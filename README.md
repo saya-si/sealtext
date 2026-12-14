@@ -75,7 +75,7 @@ python -m pip install --user .
 Find complete primary-key fingerprints:
 
 ```bash
-gpg --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10 }'
+gpg --with-colons --fingerprint | awk -F: '$1 == "pub" { primary=1 } $1 == "fpr" && primary { print $10; primary=0 }'
 ```
 
 Seal UTF-8 text for two recipients and sign it as the issuer:
@@ -101,6 +101,7 @@ Release plaintext explicitly into a pipe:
 
 ```bash
 sealtext open --stdout \
+  --expect-issuer ALICE_PRIMARY_FINGERPRINT \
   --expect-kind note \
   --expect-target 'project:example' \
   < value.seal |
@@ -120,7 +121,10 @@ sealtext use \
 
 ## Object shape
 
-The outer object is an ASCII-armored, signed-and-encrypted OpenPGP message. The signed inner payload is canonical UTF-8 text:
+The outer object is one ASCII-armored OpenPGP message. Sealtext signs the
+exact UTF-8 bytes in binary mode, without compression, then encrypts with
+integrity protection for one or more recipients. The inner payload looks
+like this.
 
 ```text
 sealtext/1
@@ -136,11 +140,24 @@ version: 1
 <body bytes begin here>
 ```
 
-Headers are sorted, unique, and signed together with the exact body. See [`docs/sealtext-1.md`](docs/sealtext-1.md) for the normative draft.
+Headers are sorted, unique, and signed together with the exact body. The
+magic line chooses the protocol. The `version` header is the object's revision.
+See the [protocol specification](docs/sealtext-1.md) and [byte-for-byte vectors](vectors/).
 
 ## What the recipient declaration means
 
-The signed `recipient-fingerprints` field records the issuer's authenticated intended recipient set. It is not proof that no additional hidden OpenPGP recipient exists, and it cannot prevent an authorized plaintext holder from disclosing the body. Clients can compare visible outer recipient key IDs where available, but exclusivity ultimately requires capability-only key custody.
+Pass full primary fingerprints to `--signer`, `--recipient` and `--expect-issuer`.
+GnuPG can use bound signing and encryption subkeys. In `inspect`, compare
+`verified_signer_fingerprint` with the expected primary. The separate
+`verified_signing_key_fingerprint` identifies the key that actually signed.
+
+The signed `recipient-fingerprints` field records the issuer's intent.
+`inspect` compares visible outer key IDs with locally known encryption keys
+for those primaries. Its `recipient_comparison.status` is `consistent`,
+`mismatch` or `indeterminate`. The latter two produce a warning on stderr
+before `open` or `use`. These diagnostics are advisory. Even a consistent
+result cannot prove exclusivity. Key IDs may be hidden or ambiguous, and
+any readable recipient can share the plaintext.
 
 ## Revocation and history
 
@@ -172,11 +189,19 @@ The end-to-end tests generate disposable OpenPGP identities and verify:
 - canonical payload parsing;
 - target guards before plaintext release;
 - direct child-process delivery;
-- rejection of modified ciphertext.
+- rejection of modified ciphertext and out-of-profile messages.
+
+The independent [OpenPGP.js peer](tests/interop/interop.test.mjs) generates
+its own keys and exchanges signed objects with the CLI in both directions.
+Run it from the checkout using Node.js 22 or newer and npm. These are test
+dependencies only.
+
+```bash
+(cd tests/interop && npm ci --ignore-scripts && npm test)
+```
 
 ## Roadmap
 
-- stabilize the `sealtext/1` draft and interoperability vectors;
 - add rekey/grant with explicit provenance and supersession;
 - build an Fcitx5 adapter for selection replacement, transient reveal, and direct commit;
 - define a capability-only local broker protocol;
