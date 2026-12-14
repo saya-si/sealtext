@@ -17,7 +17,7 @@ CHUNK_SIZE = 64 * 1024
 _HEADER_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 _KIND_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,63}$")
 _FINGERPRINT_RE = re.compile(r"^[A-F0-9]{40}(?:[A-F0-9]{24})?$")
-_OBJECT_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s]+$")
+_OBJECT_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00-\x1f\x7f]+$")
 _SUPERSEDES_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 REQUIRED_HEADERS = frozenset(
@@ -63,12 +63,11 @@ def normalize_fingerprint(value: str) -> str:
     compact = "".join(value.strip().split())
     if compact.lower().startswith("0x"):
         compact = compact[2:]
-    compact = compact.upper()
-    if not _FINGERPRINT_RE.fullmatch(compact):
+    if not compact.isascii() or not _FINGERPRINT_RE.fullmatch(compact.upper()):
         raise FormatError(
             "OpenPGP fingerprints must be complete 40- or 64-hexadecimal-character values"
         )
-    return compact
+    return compact.upper()
 
 
 def normalize_recipient_fingerprints(values: Sequence[str]) -> tuple[str, ...]:
@@ -89,7 +88,7 @@ def build_headers(
     kind: str = "text",
     target: str = "unspecified",
     object_id: str | None = None,
-    version: int = 1,
+    version: int | str = 1,
     supersedes: str | None = None,
     created_at: int | None = None,
 ) -> dict[str, str]:
@@ -99,7 +98,7 @@ def build_headers(
         "created-at": str(int(time.time()) if created_at is None else created_at),
         "issuer-fingerprint": normalize_fingerprint(issuer_fingerprint),
         "kind": kind,
-        "object-id": object_id or new_object_id(),
+        "object-id": new_object_id() if object_id is None else object_id,
         "recipient-fingerprints": ",".join(recipients),
         "target": target,
         "version": str(version),
@@ -138,18 +137,16 @@ def validate_headers(headers: Mapping[str, str]) -> None:
         )
 
     for name, value in headers.items():
-        if not _HEADER_NAME_RE.fullmatch(name):
+        if not _HEADER_NAME_RE.fullmatch(name) or name == "x-":
             raise FormatError(f"invalid header name: {name!r}")
         _validate_header_value(name, value)
 
     if headers["content-type"] != CONTENT_TYPE:
         raise FormatError(f"content-type must be exactly {CONTENT_TYPE!r}")
 
-    try:
-        created_at = int(headers["created-at"], 10)
-    except ValueError as exc:
-        raise FormatError("created-at must be a non-negative Unix timestamp") from exc
-    if created_at < 0 or str(created_at) != headers["created-at"]:
+    # Validate decimal strings directly so acceptance is independent of the
+    # interpreter's integer conversion limit and the host's numeric range.
+    if not re.fullmatch(r"0|[1-9][0-9]*", headers["created-at"]):
         raise FormatError("created-at must be a canonical non-negative Unix timestamp")
 
     issuer = normalize_fingerprint(headers["issuer-fingerprint"])
@@ -168,13 +165,9 @@ def validate_headers(headers: Mapping[str, str]) -> None:
         raise FormatError("kind must be a lowercase token of at most 64 characters")
 
     if not _OBJECT_ID_RE.fullmatch(headers["object-id"]):
-        raise FormatError("object-id must be an absolute URI without whitespace")
+        raise FormatError("object-id requires a scheme and nonempty value without whitespace or controls")
 
-    try:
-        version = int(headers["version"], 10)
-    except ValueError as exc:
-        raise FormatError("version must be a positive decimal integer") from exc
-    if version < 1 or str(version) != headers["version"]:
+    if not re.fullmatch(r"[1-9][0-9]*", headers["version"]):
         raise FormatError("version must be a canonical positive decimal integer")
 
     supersedes = headers.get("supersedes")

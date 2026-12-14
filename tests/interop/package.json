@@ -1,0 +1,10 @@
+{
+  "name": "sealtext-interop",
+  "private": true,
+  "scripts": {
+    "test": "node --test interop.test.mjs"
+  },
+  "devDependencies": {
+    "openpgp": "6.3.3"
+  }
+}

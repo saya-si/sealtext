@@ -1,0 +1,2 @@
+# Preserve signed bytes, including CRLF in the body and the empty body's separator.
+*.payload -text whitespace=-blank-at-eof,cr-at-eol

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import codecs
-import hashlib
 import os
 import subprocess
 from dataclasses import dataclass
@@ -17,6 +16,15 @@ from .core import (
     normalize_fingerprint,
     parse_payload_fd,
 )
+from .envelope import (
+    HASH_ALGORITHMS,
+    SIGNATURE_ALGORITHMS,
+    EncryptedEnvelope,
+    check_signed_message,
+    encrypted_envelope,
+    read_armor,
+)
+from .recipients import Certificate, certificates, compare_recipients
 
 
 class CryptoError(SealtextError):
@@ -35,6 +43,8 @@ class VerifiedObject:
     signer_primary_fingerprint: str
     ciphertext_sha256: str
     outer_recipient_key_ids: tuple[str, ...]
+    outer_encryption_profile: str
+    recipient_comparison: dict[str, object]
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -54,20 +64,21 @@ class VerifiedObject:
             "verified_signer_fingerprint": self.signer_primary_fingerprint,
             "verified_signing_key_fingerprint": self.signing_key_fingerprint,
             "outer_recipient_key_ids": list(self.outer_recipient_key_ids),
+            "outer_encryption_profile": self.outer_encryption_profile,
+            "recipient_comparison": self.recipient_comparison,
             "ciphertext_sha256": f"sha256:{self.ciphertext_sha256}",
             "body_sha256": f"sha256:{self.parsed.body_sha256}",
             "body_bytes": self.parsed.body_length,
         }
 
 
-def _memfd(name: str) -> int:
+def _memfile(name: str, *, buffering: int = 0) -> BinaryIO:
     if not hasattr(os, "memfd_create"):
         raise PlatformError(
             "this pre-alpha implementation requires Linux memfd_create; "
             "it will not silently fall back to a persistent plaintext temporary file"
         )
-    flags = getattr(os, "MFD_CLOEXEC", 0)
-    return os.memfd_create(name, flags=flags)
+    return os.fdopen(os.memfd_create(name), "w+b", buffering=buffering)
 
 
 def _gpg_base(gpg_bin: str) -> list[str]:
@@ -77,47 +88,96 @@ def _gpg_base(gpg_bin: str) -> list[str]:
         "--batch",
         "--yes",
         "--no-tty",
-        "--status-fd",
-        "2",
         "--auto-key-locate",
         "clear",
         "--no-auto-key-retrieve",
     ]
 
 
-def _status_records(stderr: bytes) -> list[tuple[str, tuple[str, ...]]]:
-    records: list[tuple[str, tuple[str, ...]]] = []
-    for raw_line in stderr.splitlines():
-        prefix = b"[GNUPG:] "
-        if not raw_line.startswith(prefix):
-            continue
-        text = raw_line[len(prefix) :].decode("utf-8", errors="replace")
-        fields = text.split()
-        if fields:
-            records.append((fields[0], tuple(fields[1:])))
-    return records
+def _local_certificates(gpg_bin: str) -> dict[str, Certificate]:
+    # Keep decrypted recipient declarations (including hidden recipients)
+    # out of subprocess arguments. Match the local listing in memory.
+    try:
+        result = subprocess.run(
+            _gpg_base(gpg_bin) + [
+                "--with-colons", "--with-fingerprint", "--with-subkey-fingerprint",
+                "--list-options", "show-unusable-subkeys", "--list-keys",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise CryptoError(f"GnuPG executable not found: {gpg_bin}") from exc
+    return certificates(result.stdout) if result.returncode == 0 else {}
 
 
-def _diagnostic(stderr: bytes) -> str:
-    lines = []
-    for raw_line in stderr.splitlines():
-        if raw_line.startswith(b"[GNUPG:] "):
-            continue
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if line:
-            lines.append(line)
-    if not lines:
-        return "no additional GnuPG diagnostic was emitted"
-    return "\n".join(lines[-20:])[-4096:]
+Status = dict[str, list[list[str]]]
 
 
-def _copy_fd_to_stream(fd: int, output: BinaryIO) -> None:
-    duplicate = os.dup(fd)
-    with os.fdopen(duplicate, "rb", closefd=True) as stream:
-        stream.seek(0)
-        while chunk := stream.read(CHUNK_SIZE):
-            output.write(chunk)
-    output.flush()
+def _one(records: Status, tag: str) -> list[str]:
+    entries = records.get(tag, [])
+    if len(entries) != 1:
+        raise VerificationError(f"expected exactly one {tag} status, observed {len(entries)}")
+    return entries[0]
+
+
+def _write_payload(stream: BinaryIO, prefix: bytes, body: BinaryIO) -> None:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+    try:
+        stream.write(prefix)
+        while chunk := body.read(CHUNK_SIZE):
+            if not isinstance(chunk, bytes):
+                raise FormatError("body stream must yield bytes")
+            decoder.decode(chunk, final=False)
+            stream.write(chunk)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise FormatError("body is not valid UTF-8") from exc
+
+
+def _run_gpg(
+    gpg_bin: str, args: list[str], source: BinaryIO, output: BinaryIO, *, prefix: bytes | None = None
+) -> Status:
+    # Never parse human diagnostics or key user IDs as machine status. Separate
+    # anonymous files also avoid a pipe deadlock while streaming a large body.
+    with _memfile("sealtext-status", buffering=-1) as status, _memfile("sealtext-diagnostics") as errors:
+        fd = status.fileno()
+        try:
+            with subprocess.Popen(
+                _gpg_base(gpg_bin) + ["--status-fd", str(fd), *args],
+                pass_fds=(fd,),
+                stdin=source if prefix is None else subprocess.PIPE,
+                stdout=output,
+                stderr=errors,
+            ) as process:
+                if prefix is not None:
+                    assert process.stdin is not None
+                    with process.stdin:
+                        _write_payload(process.stdin, prefix, source)
+        except FileNotFoundError as exc:
+            raise CryptoError(f"GnuPG executable not found: {gpg_bin}") from exc
+        except OSError as exc:
+            raise CryptoError(f"could not process GnuPG input: {exc}") from exc
+
+        records: Status = {}
+        status.seek(0)
+        for raw in status:
+            if raw.startswith(b"[GNUPG:] "):
+                tag, *fields = raw.removeprefix(b"[GNUPG:] ").decode("utf-8", "replace").split()
+                records.setdefault(tag, []).append(fields)
+        fatal = records.keys() & {
+            "BADMDC", "ERRMDC", "BADSIG", "DECRYPTION_FAILED", "ERRSIG", "FAILURE",
+            "NODATA", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY", "BADARMOR",
+        }
+        if process.returncode or fatal:
+            errors.seek(max(0, errors.tell() - 4096))
+            detail = errors.read().decode("utf-8", "replace").strip()
+            reason = ", ".join(sorted(fatal)) or f"exit {process.returncode}"
+            raise CryptoError(f"GnuPG failed ({reason}): {detail}")
+        output.seek(0)
+        return records
 
 
 def seal_to_stream(
@@ -130,127 +190,88 @@ def seal_to_stream(
     prefix = canonical_prefix(headers)
     signer = headers["issuer-fingerprint"]
     recipients = headers["recipient-fingerprints"].split(",")
+    requested = [signer, *recipients]
+    local = _local_certificates(gpg_bin)
+    if any(len(fingerprint) != 40 for fingerprint in requested):
+        raise CryptoError("this OpenPGP profile requires v4 primary keys")
+    if set(requested) - local.keys():
+        raise CryptoError("signer and recipients must be locally available primary-key fingerprints")
 
-    ciphertext_fd = _memfd("sealtext-ciphertext")
+    args = [
+        "--rfc4880", "--trust-model", "always", "--no-encrypt-to",
+        "--compress-algo", "none", "--cipher-algo", "AES256",
+        "--personal-digest-preferences", "SHA512 SHA384 SHA256",
+        "--armor", "--local-user", signer, "--sign",
+    ]
+    for recipient in recipients:
+        args.extend(["--recipient", recipient])
+    args.extend(["--encrypt", "--output", "-"])
+
+    with (
+        _memfile("sealtext-ciphertext", buffering=-1) as armor,
+        _memfile("sealtext-packets") as packets,
+    ):
+        records = _run_gpg(gpg_bin, args, body_stream, armor, prefix=prefix)
+        signature = _one(records, "SIG_CREATED")
+        _one(records, "END_ENCRYPTION")
+        if (
+            len(signature) < 6
+            or signature[0] != "S"
+            or signature[1] not in map(str, SIGNATURE_ALGORITHMS)
+            or signature[2] not in map(str, HASH_ALGORITHMS)
+            or signature[3] != "00"
+            or signature[5] not in local[signer].signing_keys
+        ):
+            raise CryptoError("GnuPG did not produce the requested binary signature")
+        read_armor(armor, packets)
+        envelope = encrypted_envelope(packets)
+        if compare_recipients(
+            recipients, envelope.recipient_key_ids, local
+        )["status"] != "consistent":
+            raise CryptoError("GnuPG did not encrypt to the requested visible recipients")
+        armor.seek(0)
+        while chunk := armor.read(CHUNK_SIZE):
+            output_stream.write(chunk)
+        output_stream.flush()
+
+
+def _parse_valid_signature(records: Status) -> tuple[str, str]:
+    _one(records, "NEWSIG")
+    _one(records, "GOODSIG")
+    fields = _one(records, "VALIDSIG")
+    if len(fields) < 10 or fields[4] != "4" or fields[8] != "00":
+        raise VerificationError("expected a v4 binary signature with a primary fingerprint")
     try:
-        ciphertext_output = os.fdopen(os.dup(ciphertext_fd), "wb", closefd=True)
-        args = _gpg_base(gpg_bin) + [
-            "--trust-model",
-            "always",
-            "--compress-algo",
-            "none",
-            "--armor",
-            "--local-user",
-            signer,
-            "--sign",
-        ]
-        for recipient in recipients:
-            args.extend(["--recipient", recipient])
-        args.extend(["--encrypt", "--output", "-"])
-
-        try:
-            process = subprocess.Popen(
-                args,
-                stdin=subprocess.PIPE,
-                stdout=ciphertext_output,
-                stderr=subprocess.PIPE,
-            )
-        except FileNotFoundError as exc:
-            ciphertext_output.close()
-            raise CryptoError(f"GnuPG executable not found: {gpg_bin}") from exc
-
-        assert process.stdin is not None
-        assert process.stderr is not None
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
-        write_error: Exception | None = None
-
-        try:
-            process.stdin.write(prefix)
-            while chunk := body_stream.read(CHUNK_SIZE):
-                if not isinstance(chunk, bytes):
-                    raise FormatError("body stream must yield bytes")
-                decoder.decode(chunk, final=False)
-                process.stdin.write(chunk)
-            decoder.decode(b"", final=True)
-        except (BrokenPipeError, OSError, UnicodeDecodeError, FormatError) as exc:
-            write_error = exc
-        finally:
-            try:
-                process.stdin.close()
-            except OSError:
-                pass
-
-        stderr = process.stderr.read()
-        return_code = process.wait()
-        ciphertext_output.close()
-
-        if write_error is not None:
-            if isinstance(write_error, UnicodeDecodeError):
-                raise FormatError("body is not valid UTF-8") from write_error
-            if isinstance(write_error, FormatError):
-                raise write_error
-            raise CryptoError(
-                f"could not stream plaintext to GnuPG: {write_error}; {_diagnostic(stderr)}"
-            ) from write_error
-
-        records = _status_records(stderr)
-        tags = {tag for tag, _ in records}
-        if return_code != 0 or "SIG_CREATED" not in tags or "END_ENCRYPTION" not in tags:
-            raise CryptoError(
-                f"GnuPG failed to sign and encrypt the object (exit {return_code}): "
-                f"{_diagnostic(stderr)}"
-            )
-
-        _copy_fd_to_stream(ciphertext_fd, output_stream)
-    finally:
-        os.close(ciphertext_fd)
-
-
-def _copy_ciphertext_to_memfd(input_stream: BinaryIO) -> tuple[int, str]:
-    fd = _memfd("sealtext-input-ciphertext")
-    digest = hashlib.sha256()
-    try:
-        with os.fdopen(os.dup(fd), "wb", closefd=True) as output:
-            while chunk := input_stream.read(CHUNK_SIZE):
-                if not isinstance(chunk, bytes):
-                    raise FormatError("ciphertext input stream must yield bytes")
-                digest.update(chunk)
-                output.write(chunk)
-        os.lseek(fd, 0, os.SEEK_SET)
-        return fd, digest.hexdigest()
-    except Exception:
-        os.close(fd)
-        raise
-
-
-def _parse_valid_signature(
-    records: list[tuple[str, tuple[str, ...]]],
-) -> tuple[str, str]:
-    valid = [fields for tag, fields in records if tag == "VALIDSIG"]
-    if len(valid) != 1:
-        raise VerificationError(
-            f"sealtext/1 requires exactly one valid OpenPGP signature; observed {len(valid)}"
-        )
-
-    fields = valid[0]
-    if not fields:
-        raise VerificationError("GnuPG emitted an incomplete VALIDSIG status record")
-
-    try:
-        signing_fingerprint = normalize_fingerprint(fields[0])
+        return normalize_fingerprint(fields[0]), normalize_fingerprint(fields[9])
     except FormatError as exc:
-        raise VerificationError("GnuPG emitted an invalid signing-key fingerprint") from exc
+        raise VerificationError("invalid verified signing or primary fingerprint") from exc
 
-    primary_fingerprint = signing_fingerprint
-    # GnuPG's final VALIDSIG field is the primary-key fingerprint when a signing
-    # subkey was used. Older implementations may omit it.
-    if len(fields) >= 10:
-        try:
-            primary_fingerprint = normalize_fingerprint(fields[9])
-        except FormatError:
-            primary_fingerprint = signing_fingerprint
 
-    return signing_fingerprint, primary_fingerprint
+def _check_encryption_status(envelope: EncryptedEnvelope, records: Status) -> None:
+    """Bind GnuPG's verified cipher status to the parsed outer profile."""
+    for tag in ("DECRYPTION_KEY", "DECRYPTION_OKAY", "GOODMDC", "END_DECRYPTION"):
+        _one(records, tag)
+    info = _one(records, "DECRYPTION_INFO")
+    if envelope.profile == "seipd-v1-mdc":
+        valid = (
+            len(info) >= 2
+            and info[0] == "2"
+            and info[1] in {"7", "8", "9"}
+            and info[2:] in ([], ["0"])
+        )
+    elif envelope.profile == "aead-v1-ocb":
+        valid = (
+            len(info) == 3
+            and info[0] == "0"
+            and info[1] == str(envelope.cipher_algorithm)
+            and info[2] == str(envelope.aead_algorithm)
+        )
+    else:  # Defensive: encrypted_envelope() only constructs supported profiles.
+        valid = False
+    if not valid:
+        raise VerificationError(
+            f"GnuPG encryption status does not match {envelope.profile}"
+        )
 
 
 def decrypt_and_verify(
@@ -258,75 +279,43 @@ def decrypt_and_verify(
     input_stream: BinaryIO,
     gpg_bin: str = "gpg",
 ) -> VerifiedObject:
-    ciphertext_fd, ciphertext_digest = _copy_ciphertext_to_memfd(input_stream)
-    plaintext_fd = _memfd("sealtext-verified-plaintext")
+    with (
+        _memfile("sealtext-packets") as packets,
+        _memfile("sealtext-signed") as signed,
+        _memfile("sealtext-verified-plaintext") as plaintext,
+    ):
+        digest = read_armor(input_stream, packets)
+        envelope = encrypted_envelope(packets)
 
-    try:
-        ciphertext_input = os.fdopen(os.dup(ciphertext_fd), "rb", closefd=True)
-        plaintext_output = os.fdopen(os.dup(plaintext_fd), "wb", closefd=True)
-        try:
-            result = subprocess.run(
-                _gpg_base(gpg_bin) + ["--decrypt"],
-                stdin=ciphertext_input,
-                stdout=plaintext_output,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise CryptoError(f"GnuPG executable not found: {gpg_bin}") from exc
-        finally:
-            ciphertext_input.close()
-            plaintext_output.close()
+        # Unwrap once so we can enforce the inner packet profile without
+        # asking GnuPG to decompress or recursively decrypt arbitrary input.
+        records = _run_gpg(gpg_bin, ["--no-armor", "--unwrap", "--decrypt"], packets, signed)
+        _check_encryption_status(envelope, records)
 
-        records = _status_records(result.stderr)
-        tags = {tag for tag, _ in records}
-        fatal_tags = {
-            "BADMDC",
-            "BADSIG",
-            "DECRYPTION_FAILED",
-            "ERRSIG",
-            "FAILURE",
-            "NODATA",
-        }
-        observed_fatal = sorted(tags & fatal_tags)
-
-        if result.returncode != 0 or observed_fatal:
-            details = ", ".join(observed_fatal) if observed_fatal else "none"
-            raise CryptoError(
-                f"GnuPG could not decrypt and verify the object (exit {result.returncode}; "
-                f"fatal status tags: {details}): {_diagnostic(result.stderr)}"
-            )
-        if "DECRYPTION_OKAY" not in tags:
-            raise VerificationError("input was not a successfully decrypted OpenPGP object")
-
+        signing_id = check_signed_message(signed)
+        records = _run_gpg(gpg_bin, ["--no-armor", "--decrypt"], signed, plaintext)
+        if _one(records, "PLAINTEXT")[:1] != ["62"]:
+            raise VerificationError("expected one binary literal")
         signing_fingerprint, primary_fingerprint = _parse_valid_signature(records)
-        parsed = parse_payload_fd(plaintext_fd)
-        declared_issuer = parsed.headers["issuer-fingerprint"]
-        if declared_issuer != primary_fingerprint:
+        if len(signing_fingerprint) != 40 or signing_id != signing_fingerprint[-16:]:
+            raise VerificationError("one-pass signature key ID does not match the signing key")
+        parsed = parse_payload_fd(plaintext.fileno())
+        if parsed.headers["issuer-fingerprint"] != primary_fingerprint:
             raise VerificationError(
-                "signed issuer-fingerprint does not match the verified OpenPGP primary key: "
-                f"declared {declared_issuer}, verified {primary_fingerprint}"
+                "signed issuer-fingerprint does not match the verified OpenPGP primary key"
             )
 
-        recipient_ids = tuple(
-            fields[0].upper()
-            for tag, fields in records
-            if tag == "ENC_TO" and fields
+        declared = parsed.headers["recipient-fingerprints"].split(",")
+        comparison = compare_recipients(
+            declared, envelope.recipient_key_ids, _local_certificates(gpg_bin)
         )
-
-        os.close(ciphertext_fd)
-        ciphertext_fd = -1
         return VerifiedObject(
-            fd=plaintext_fd,
+            fd=os.dup(plaintext.fileno()),
             parsed=parsed,
             signing_key_fingerprint=signing_fingerprint,
             signer_primary_fingerprint=primary_fingerprint,
-            ciphertext_sha256=ciphertext_digest,
-            outer_recipient_key_ids=recipient_ids,
+            ciphertext_sha256=digest,
+            outer_recipient_key_ids=envelope.recipient_key_ids,
+            outer_encryption_profile=envelope.profile,
+            recipient_comparison=comparison,
         )
-    except Exception:
-        os.close(plaintext_fd)
-        raise
-    finally:
-        if ciphertext_fd >= 0:
-            os.close(ciphertext_fd)
