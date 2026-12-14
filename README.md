@@ -118,6 +118,13 @@ sealtext use \
 
 `open` refuses interactive terminal disclosure unless `--allow-terminal` is also present. `seal` refuses echoed terminal input unless `--prompt` is requested.
 
+## Offline Grist exports
+
+The [Grist row adapter](docs/grist.md) stores complete armored objects in a
+six-column `Sealed_Objects` table. It round-trips JSON and CSV locally, checks
+the exact ciphertext digest, and plans upserts by object ID and version.
+The table remains untrusted. Verify the signed object locally before use.
+
 ## Object shape
 
 The outer object is an ASCII-armored, signed-and-encrypted OpenPGP message. The signed inner payload is canonical UTF-8 text:
@@ -180,7 +187,7 @@ The end-to-end tests generate disposable OpenPGP identities and verify:
 - add rekey/grant with explicit provenance and supersession;
 - build an Fcitx5 adapter for selection replacement, transient reveal, and direct commit;
 - define a capability-only local broker protocol;
-- add optional storage adapters, including Grist, without making storage cryptographically trusted;
+- extend storage adapters without making storage cryptographically trusted;
 - perform clean-machine key recovery and independent security review.
 
 Licensed under Apache-2.0.
