@@ -1,135 +1,238 @@
-# Sealtext 1 — protocol draft
+# Sealtext 1 protocol
 
-Status: **pre-alpha draft**, 2026-12-14.
-
-The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** are to be interpreted as normative requirements.
+**Pre-alpha specification, 2026-12-14.** The capitalized requirements use
+[BCP 14](https://www.rfc-editor.org/rfc/rfc8174).
 
 ## 1. Scope
 
-Sealtext 1 represents a UTF-8 text body together with authenticated context and an intended recipient declaration inside a signed, multi-recipient encrypted OpenPGP message. The result is suitable for storage or transport anywhere that preserves ASCII text.
+Sealtext carries a UTF-8 body, authenticated context and an issuer's intended
+recipient set in one portable ASCII string. To produce an object, serialize
+sections 3–5, sign those exact bytes, then encrypt and armor as in section 2.
+To consume one, follow section 6 before exposing any body bytes.
 
-The format is independent of password-management, storage, synchronization, user-interface, and broker implementations.
+## 2. OpenPGP profile
 
-## 2. Outer envelope
+Use [RFC 4880](https://www.rfc-editor.org/rfc/rfc4880) packet framing with
+the algorithm numbers in [RFC 9580](https://www.rfc-editor.org/rfc/rfc9580).
+This is a compatibility profile for v4 keys. The interoperable baseline is
+Ed25519Legacy signing, Curve25519Legacy ECDH encryption, SHA-256 or SHA-512
+and AES-256. The [independent peer](../tests/interop/interop.test.mjs) uses
+this combination. Implementations MUST reject unsupported algorithms.
 
-A Sealtext 1 object MUST be an ASCII-armored OpenPGP message containing exactly one signed inner payload and encrypted to one or more recipients.
+### Keys and identities
 
-A conforming producer MUST:
+Both sides MUST use local keys without network discovery. Producers MUST
+resolve each requested full **primary** fingerprint to that exact certificate
+before signing or encrypting. A subkey fingerprint, short ID, name or address
+cannot select a primary. Use a valid signing key and a valid encryption key
+for each recipient, checking the relevant OpenPGP bindings and key usage.
+Either operation may use the primary itself or a suitable bound subkey.
 
-1. identify signing and recipient keys by complete primary-key fingerprint;
-2. sign the exact canonical inner payload;
-3. encrypt the signed payload to every declared recipient;
-4. avoid network key discovery during the operation;
-5. produce standard ASCII armor beginning with `-----BEGIN PGP MESSAGE-----`.
+The signed fields always identify primaries, including after subkey rotation.
+Include the signer as a recipient only if requested. Producers MUST encrypt
+to every declared recipient and MUST NOT add undeclared recipients. The CLI
+emits visible IDs. Consumers also handle hidden IDs as described in section 7.
 
-A conforming consumer MUST complete authenticated decryption before releasing any body bytes. It MUST reject missing, bad, unknown, or ambiguous signatures.
+### Packet sequence
+
+The decoded message MUST consist of exactly these packets, in order.
+
+```text
+one or more Public-Key Encrypted Session Key packets (tag 1, version 3)
+one Symmetrically Encrypted Integrity Protected Data packet (tag 18, version 1)
+    one One-Pass Signature packet (tag 4, version 3)
+    one Literal Data packet (tag 11)
+    one Signature packet (tag 2, version 4)
+    the required Modification Detection Code (tag 19)
+```
+
+- Session keys use RSA (1) or ECDH (18). Each recipient ID identifies the
+  actual encryption key, or is all zero for a hidden recipient.
+- Data encryption uses AES-128, AES-192 or AES-256 (7, 8, 9) with the v1
+  integrity check. Verify the MDC through the OpenPGP library.
+- The one-pass packet has final flag 1. Its signing key ID MUST match the
+  actual signing key. Its signature type, public-key algorithm and hash MUST
+  agree with the trailing signature.
+- Literal mode MUST be binary (`b`, 0x62). Use an empty filename. Consumers
+  ignore filename and literal timestamp, including for filesystem operations.
+- Sign the literal contents as a binary document (0x00) using RSA (1),
+  ECDSA (19) or EdDSALegacy (22) and SHA-256, SHA-384 or SHA-512 (8, 9, 10).
+  Use a digest appropriate for the key. Text-mode signatures can canonicalize
+  newlines and MUST be rejected.
+- Old and new packet headers with definite lengths are allowed. New-format
+  partial lengths are allowed only on tags 18 and 11 per RFC 4880 §4.2.2.4.
+  Reject other packet sequences, including compression, passphrase session
+  keys (even alongside public-key recipients), nesting, extra signatures,
+  unauthenticated encryption and trailing packets.
+
+### Armor
+
+The object MUST start with `-----BEGIN PGP MESSAGE-----` and finish with
+`-----END PGP MESSAGE-----`, each on its own line. Use LF or CRLF. The last
+line ending is optional. Reject binary input, surrounding text, blank lines
+outside the block, multipart armor and concatenated messages.
+
+After the opening line, allow zero or more ASCII armor headers matching
+`[A-Za-z0-9-]+: [ -~]*` (maximum 1,024 bytes each excluding line endings),
+then one empty line. Ignore their contents. Encode the packets using standard
+padded Base64 in lines of 4–76 characters, each a multiple of four. Padding
+appears only at the end if needed. An optional line of `=` followed by the
+four Base64 characters of the RFC 4880 CRC-24 precedes the closing line.
+Check it if present. The checksum has no authentication value.
 
 ## 3. Inner payload
 
-The decrypted byte stream has this grammar:
+Quoted strings are case-sensitive ASCII. LF is one byte (0x0A). All regular
+expressions here match whole fields, with ASCII ranges as written.
 
 ```text
-magic       = "sealtext/1" LF
+payload     = "sealtext/1" LF 1*header-line LF body
 header-line = name ": " value LF
-payload     = magic 1*(header-line) LF body
+name        = [a-z][a-z0-9-]{0,62}
 ```
 
-`LF` is byte `0x0A`. Carriage returns are forbidden in the header block. The body is the complete remainder of the byte stream and MAY be empty.
-
-The entire inner payload, including headers, blank separator, and body, is signed.
+The first byte starts the magic line. There is no leading BOM. The prefix,
+from that first byte through the empty line's LF inclusive, MUST fit in
+65,536 bytes. Use strict UTF-8 throughout. Reject malformed sequences.
 
 ## 4. Canonical headers
 
-Header names:
+Emit each name exactly once in ascending bytewise order. Split each line at
+the first literal colon and space (0x3A 0x20). Every subsequent byte before
+LF belongs to the value, including any further spaces or colons. A value
+MUST contain 1–16,384 UTF-8 bytes and MUST NOT contain NUL, CR or LF. Never
+trim, fold, escape or normalize values. Reject any noncanonical input.
 
-- contain only lowercase ASCII letters, digits, and hyphens;
-- begin with a lowercase ASCII letter;
-- are unique;
-- appear in ascending bytewise lexicographic order.
-
-Header values are UTF-8, non-empty, and MUST NOT contain NUL, CR, or LF. The complete header block, including magic and terminating blank line, MUST NOT exceed 65,536 bytes.
-
-Unknown extension headers MUST begin with `x-`. A version-1 consumer MUST reject unknown unprefixed headers.
-
-### Required headers
-
-| Header | Meaning |
+| Required name | Exact value or rule |
 |---|---|
-| `content-type` | Exactly `text/plain; charset=utf-8`. |
-| `created-at` | Canonical non-negative Unix timestamp in decimal seconds. |
-| `issuer-fingerprint` | Uppercase complete OpenPGP primary-key fingerprint of the signer. |
-| `kind` | Lowercase semantic token of at most 64 characters. |
-| `object-id` | Stable absolute URI identifying the logical object. UUID URNs are recommended. |
-| `recipient-fingerprints` | Sorted, unique, comma-separated uppercase complete primary-key fingerprints. |
-| `target` | Authenticated use or storage context; `unspecified` is permitted. |
-| `version` | Canonical positive decimal version of the logical object. |
+| `content-type` | `text/plain; charset=utf-8` |
+| `created-at` | Unix seconds in decimal, `0\|[1-9][0-9]*` |
+| `issuer-fingerprint` | Signer's full primary fingerprint |
+| `kind` | `[a-z0-9][a-z0-9._/-]{0,63}` |
+| `object-id` | Stable identifier with a scheme, as defined below |
+| `recipient-fingerprints` | One or more full primary fingerprints, unique and sorted by ASCII bytes, joined by a single comma without spaces |
+| `target` | Exact use or storage context, including the permitted literal `unspecified` |
+| `version` | Positive decimal logical object revision, `[1-9][0-9]*` |
 
-### Optional headers
+Both decimal fields are bounded by the value byte limit alone. They can be
+validated as strings. Fingerprint syntax is exactly 40 or 64 uppercase ASCII
+hex digits without separators or prefix. The v4 keys in this profile have
+40 digits. The inner grammar also preserves 64-digit identifiers losslessly.
+Their syntax alone conveys no support for other OpenPGP key versions. Never
+truncate or pad a fingerprint.
 
-| Header | Meaning |
-|---|---|
-| `supersedes` | `sha256:<lowercase-hex-digest>` of the prior outer ciphertext. |
+An `object-id` starts with `[A-Za-z][A-Za-z0-9+.-]*:` followed by at least
+one character. The suffix excludes U+0000–001F, U+007F and Unicode
+`White_Space`. This is the entire syntax check. Compare the original value
+exactly, without URI decoding or case folding. UUID URNs are recommended.
+
+The optional `supersedes` value matches `sha256:[0-9a-f]{64}`. Hash every
+byte of the previous **armored object** as stored, including any final line
+ending. Re-armoring can change this digest.
+
+Other names MUST start with `x-` and have a nonempty suffix within the name
+grammar. Apply the same ordering, uniqueness and size checks. Consumers MUST
+accept well-formed unknown extensions, include them in verification and
+ignore their semantics. Expose them unchanged on inspection. An extension
+MUST NOT change required processing or weaken a policy check. Reject unknown
+unprefixed names. New mandatory semantics require a new protocol version.
 
 ## 5. Body
 
-The body MUST be valid UTF-8. Its bytes are not newline-normalized. A producer MUST NOT append a terminal newline that was absent from the source.
+The body is the entire remaining byte string. It MAY be empty. Preserve
+every UTF-8 byte, including NUL, a body BOM, decomposed characters, CR, LF
+and any trailing newline. Never add a newline or apply text normalization.
 
-Sealtext 1 is intentionally text-specific. Binary payloads require a later content-type extension or an external textual encoding.
+The [vectors](../vectors/README.md) give exact payloads, corresponding
+header and body strings, digests and rejection cases. The fingerprint
+placeholders must be replaced with real test key fingerprints before signing.
 
-## 6. Verification algorithm
+## 6. Verification and release
 
-Before releasing the body, a consumer MUST:
+1. Require one object in the section 2 profile. Decrypt with a recipient
+   private key and complete integrity verification. Stage plaintext privately.
+2. Require exactly one cryptographically good signature covering the entire
+   payload. Reject missing, unknown, bad, expired, revoked or ambiguous
+   signatures and invalid signing-key bindings. Derive the full primary
+   fingerprint from the verified certificate. Fail if that identity is unavailable.
+3. Parse and validate sections 3–5, including the entire body. Require
+   `issuer-fingerprint` to equal the verified primary fingerprint exactly.
+   An issuer field cannot supply the evidence for its own verification.
+4. Compare visible recipients as in section 7 and enforce local policy.
+   Match caller-supplied kind, target, object identifier and issuer exactly.
+   Applications requiring a specific issuer SHOULD pin its primary fingerprint
+   independently. A valid signature alone does not establish authorization.
+5. Only after these checks may a consumer report verified metadata, release
+   body bytes or start a downstream consumer. On failure release nothing.
 
-1. decrypt the OpenPGP message successfully;
-2. observe exactly one cryptographically valid signature;
-3. identify the signer's primary-key fingerprint;
-4. parse the inner payload under the canonical rules above;
-5. require the verified primary fingerprint to equal `issuer-fingerprint`;
-6. enforce any caller-supplied expectations such as `target`, `kind`, `object-id`, or issuer;
-7. only then release or use body bytes.
+In CLI inspection, `verified_signer_fingerprint` identifies the primary.
+`verified_signing_key_fingerprint` identifies the actual signing key.
+They are equal when the primary signs directly.
 
-A consumer SHOULD stage unverified plaintext in volatile anonymous storage. It MUST NOT stream unverified plaintext into the final target.
+## 7. Recipient declaration and visible discrepancies
 
-## 7. Recipient declaration
+The signature authenticates the issuer's **intent**. The outer session-key
+packets are outside the signature. A readable recipient can re-encrypt an
+intact signed payload, and key IDs can be hidden, copied or collide.
+**No comparison establishes recipient exclusivity or proves access.**
 
-`recipient-fingerprints` is an authenticated statement of issuer intent. It is not cryptographic proof that the outer OpenPGP envelope contains no additional or hidden recipient, nor can it prevent disclosure after an authorized recipient obtains plaintext.
+Report observed IDs separately from signed fields. The CLI returns
+`outer_recipient_key_ids` in packet order (16 uppercase hex digits each)
+and a `recipient_comparison` object. Compute the comparison as follows.
 
-A consumer MAY compare visible outer recipient key IDs against locally resolved declared keys and warn on discrepancies. Such comparison does not establish exclusivity in the presence of hidden recipients.
+1. Count all-zero IDs as `hidden_recipient_count`. Compare the set of
+   remaining IDs against the locally known encryption-capable primary and
+   subkey IDs for each declared primary. Use the actual key IDs, never
+   just a suffix of the declared primary.
+2. List primaries with no local encryption IDs in
+   `unresolved_recipient_fingerprints`. List resolved primaries with no
+   visible match in `missing_recipient_fingerprints`. List visible IDs
+   matching zero or multiple declared primaries in `unmatched_visible_key_ids`
+   or `ambiguous_key_ids`, respectively. Sort and deduplicate each list.
+3. Set `status` to `mismatch` for an unmatched visible ID when all declarations
+   resolve, or for a missing primary when no IDs are hidden. Otherwise use
+   `indeterminate` if any ID is hidden or ambiguous or a declaration is
+   unresolved. Use `consistent` in all other cases.
 
-Exclusive non-revealing use requires a capability-only recipient whose private key is held by a constrained broker or hardware service rather than by a readable recipient.
+Clients MUST surface discrepancies and incomplete comparisons. Reports are
+advisory and relative to local certificate data, which may be stale.
+The CLI includes the report in `inspect` and warns on stderr before `open`
+or `use` for either non-consistent result. Local policy MAY refuse release.
+Exclusive non-revealing use requires constrained key custody and operations.
 
-## 8. Operation vocabulary
+## 8. Operations and history
 
-The format defines these semantic operations independently of any interface:
+`seal` creates a signed encrypted object. `inspect` verifies it without
+releasing the body. `open` or `read` releases it explicitly. `use` delivers
+it to a local sink. Forwarding preserves the exact ciphertext. Granting or
+removing access requires a newly sealed object and SHOULD advance the logical
+revision with a `supersedes` link.
 
-- **seal**: plaintext → newly signed and encrypted Sealtext object;
-- **inspect**: verified object → authenticated metadata without body release;
-- **read/open**: verified object → explicit plaintext release;
-- **use**: verified object → direct local sink without ordinary reveal/copy;
-- **carry/forward**: move exact ciphertext without decryption;
-- **grant/rekey**: decrypt locally and create a new object for a changed recipient set.
+An old ciphertext stays readable with its old keys. Rotate or invalidate
+the underlying value when needed. A signature and a revision number alone
+cannot prevent rollback. Applications requiring freshness MUST maintain an
+independent latest revision or digest witness.
 
-Forwarding exact ciphertext cannot add a recipient. Adding or removing a recipient is a new cryptographic act and SHOULD produce a new object version and provenance edge.
+## 9. Local plaintext handling
 
-## 9. Revocation and rollback
+Consumers SHOULD stage plaintext in anonymous memory and avoid persistent
+temporary files, command-line or environment disclosure, and shell-mediated
+delivery. Terminal and clipboard release SHOULD require explicit consent.
+See the [threat model](threat-model.md) for endpoint limitations.
 
-Changing a recipient set does not revoke already-distributed ciphertext. If the body is a revocable credential or token, the underlying value MUST be rotated or invalidated when old recipients must lose effective access.
+## 10. Upgrades and negotiation
 
-A valid signature does not establish freshness. Applications requiring anti-rollback properties MUST maintain an external monotonic version witness, latest-ciphertext digest, transparency log, or equivalent storage-level invariant.
+The signed magic line selects the **protocol**. The `version` header tracks
+revisions of one **object**. Neither an armor header nor an extension can
+override the magic. Consumers MUST reject unsupported magic and incompatible
+profiles without falling back to plain text, generic OpenPGP or another
+parser after a verification error.
 
-## 10. Local plaintext handling
-
-A conforming implementation SHOULD:
-
-- avoid plaintext command-line arguments and environment variables;
-- avoid persistent plaintext temporary files;
-- avoid clipboard release by default;
-- use direct file descriptors, anonymous memory files, input-method commitment, or constrained local broker calls;
-- make terminal or clipboard disclosure explicit;
-- never invoke a shell merely to deliver plaintext to a child process.
-
-These measures reduce incidental exposure but do not protect a compromised endpoint.
-
-## 11. Cryptographic agility
-
-Sealtext 1 specifies OpenPGP as its outer envelope but does not define a custom cipher. A future format version may define another standard envelope while retaining the same operation model. Such an object MUST use a different magic/version identifier.
+There is no in-band negotiation. When capabilities are unknown, use the
+version 1 baseline only if local policy permits. With authenticated
+out-of-band capabilities, choose a mutually supported version acceptable
+to the issuer and every recipient, preferring the highest allowed version.
+Fail if none exists. Never downgrade automatically in response to a failure
+or an unauthenticated hint. Incompatible changes require a distinct magic.
+Migration requires verifying the old object under its own rules, then
+explicitly reserializing, signing and encrypting the new one.
