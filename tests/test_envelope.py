@@ -5,7 +5,12 @@ import unittest
 from io import BytesIO
 
 from sealtext.core import FormatError
-from sealtext.envelope import check_signed_message, encrypted_recipients, read_armor
+from sealtext.envelope import (
+    check_signed_message,
+    encrypted_envelope,
+    encrypted_recipients,
+    read_armor,
+)
 from sealtext.recipients import Certificate, compare_recipients
 
 ARMOR = b"-----BEGIN PGP MESSAGE-----\nComment: test\n\nMTIzNDU2Nzg5\n-----END PGP MESSAGE-----\n"
@@ -36,17 +41,34 @@ class EnvelopeTests(unittest.TestCase):
     def test_packet_boundaries(self) -> None:
         # Minimal framing only. The cryptographic checks run in the GnuPG tests.
         recipient = b"\x84\x0b\x03" + bytes.fromhex("0123456789ABCDEF") + b"\x12\x00"
-        data = b"\xd2\xe9\x01" + bytes(511) + b"\x00"  # Partial, then final length 0.
-        message = recipient + data
-        self.assertEqual(encrypted_recipients(BytesIO(message)), ("0123456789ABCDEF",))
+
+        # The smallest RFC-valid partial chunk is one byte. The fixed prefix may
+        # span several chunks; accepting partial lengths must not assume 512 bytes.
+        mdc = recipient + b"\xd2\xe0\x01\x00"
+        parsed = encrypted_envelope(BytesIO(mdc))
+        self.assertEqual(parsed.recipient_key_ids, ("0123456789ABCDEF",))
+        self.assertEqual(parsed.profile, "seipd-v1-mdc")
+
+        aead = recipient + b"\xd4\xe0\x01\xe0\x09\xe0\x02\xe0\x10\x00"
+        parsed = encrypted_envelope(BytesIO(aead))
+        self.assertEqual(parsed.profile, "aead-v1-ocb")
+        self.assertEqual((parsed.cipher_algorithm, parsed.aead_algorithm), (9, 2))
+        self.assertEqual(encrypted_recipients(BytesIO(aead)), ("0123456789ABCDEF",))
+
         for bad in (
-            data, recipient, message[:-1], message + data, message + recipient,
+            mdc[len(recipient):], recipient, mdc[:-1], mdc + mdc[len(recipient):],
+            mdc + recipient,
             recipient + b"\xd2\x01\x02",  # Unsupported SEIPD version.
+            recipient + b"\xd4\x04\x02\x09\x02\x10",  # Unsupported AEAD version.
+            recipient + b"\xd4\x04\x01\x02\x02\x10",  # Unsupported cipher.
+            recipient + b"\xd4\x04\x01\x09\x03\x10",  # Unsupported AEAD mode.
+            recipient + b"\xd4\x04\x01\x09\x02\x39",  # Invalid chunk exponent.
             recipient + b"\xd2\xff\xff\xff\xff\xff",  # Truncated four-octet length.
-            b"\x87" + message,  # Indeterminate length.
+            b"\x87" + mdc,  # Indeterminate length.
+            b"\xc1\xe0\x03\x00" + mdc,  # Partial length on a fixed-size PKESK.
         ):
-            with self.subTest(size=len(bad)), self.assertRaises(FormatError):
-                encrypted_recipients(BytesIO(bad))
+            with self.subTest(data=bad.hex()), self.assertRaises(FormatError):
+                encrypted_envelope(BytesIO(bad))
 
     def test_signature_profile(self) -> None:
         one_pass = b"\x90\x0d\x03\x00\x08\x16" + bytes(8) + b"\x01"

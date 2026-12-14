@@ -12,12 +12,11 @@ To consume one, follow section 6 before exposing any body bytes.
 
 ## 2. OpenPGP profile
 
-Use [RFC 4880](https://www.rfc-editor.org/rfc/rfc4880) packet framing with
-the algorithm numbers in [RFC 9580](https://www.rfc-editor.org/rfc/rfc9580).
-This is a compatibility profile for v4 keys. The interoperable baseline is
-Ed25519Legacy signing, Curve25519Legacy ECDH encryption, SHA-256 or SHA-512
-and AES-256. The [independent peer](../tests/interop/interop.test.mjs) uses
-this combination. Implementations MUST reject unsupported algorithms.
+Sealtext 1 uses v4 OpenPGP certificates and an RFC-4880-style signed message.
+The interoperable baseline is Ed25519Legacy signing, Curve25519Legacy ECDH
+encryption, SHA-256 or SHA-512 and AES-256. The
+[independent peer](../tests/interop/interop.test.mjs) uses this combination.
+Implementations MUST reject unsupported algorithms and packet structures.
 
 ### Keys and identities
 
@@ -33,23 +32,46 @@ Include the signer as a recipient only if requested. Producers MUST encrypt
 to every declared recipient and MUST NOT add undeclared recipients. The CLI
 emits visible IDs. Consumers also handle hidden IDs as described in section 7.
 
-### Packet sequence
+### Outer encryption profiles
 
-The decoded message MUST consist of exactly these packets, in order.
+After one or more Public-Key Encrypted Session Key packets (tag 1, version 3),
+Sealtext 1 permits exactly one of these authenticated-encryption packets:
+
+1. **`seipd-v1-mdc`** — Symmetrically Encrypted Integrity Protected Data
+   (tag 18, version 1) using AES-128, AES-192 or AES-256 (7, 8, 9) and the
+   RFC 4880 Modification Detection Code.
+2. **`aead-v1-ocb`** — the pre-RFC-9580 AEAD Encrypted Data packet
+   (tag 20, version 1), using AES-128, AES-192 or AES-256 and OCB (2).
+   This transitional profile is included because GnuPG 2.4.4 can emit it for
+   v4 certificates advertising AEAD even when invoked with `--rfc4880`.
+   OpenPGP.js 6 retains read support for this legacy packet.
+
+The second profile is **not** the final RFC 9580 SEIPD version 2 construction.
+A future Sealtext profile may add the final form explicitly. Producers MAY emit
+either profile above. Consumers MUST finish the corresponding cryptographic
+integrity verification before parsing or exposing the signed payload, and
+SHOULD report the observed profile as verified envelope metadata. It is not
+a signed property: a readable recipient can re-encrypt the same signed payload
+under another supported profile.
+
+Each session-key recipient ID identifies the actual encryption key, or is all
+zero for a hidden recipient. Session keys use RSA (1) or ECDH (18).
+
+### Signed packet sequence
+
+The decrypted and integrity-verified content MUST contain exactly these packets,
+in order:
 
 ```text
-one or more Public-Key Encrypted Session Key packets (tag 1, version 3)
-one Symmetrically Encrypted Integrity Protected Data packet (tag 18, version 1)
-    one One-Pass Signature packet (tag 4, version 3)
-    one Literal Data packet (tag 11)
-    one Signature packet (tag 2, version 4)
-    the required Modification Detection Code (tag 19)
+one One-Pass Signature packet (tag 4, version 3)
+one Literal Data packet (tag 11)
+one Signature packet (tag 2, version 4)
 ```
 
-- Session keys use RSA (1) or ECDH (18). Each recipient ID identifies the
-  actual encryption key, or is all zero for a hidden recipient.
-- Data encryption uses AES-128, AES-192 or AES-256 (7, 8, 9) with the v1
-  integrity check. Verify the MDC through the OpenPGP library.
+For `seipd-v1-mdc`, the encrypted packet also carries the required MDC trailer,
+which the OpenPGP implementation verifies and removes before the sequence above
+is parsed. `aead-v1-ocb` authenticates its chunks and final summary tag instead.
+
 - The one-pass packet has final flag 1. Its signing key ID MUST match the
   actual signing key. Its signature type, public-key algorithm and hash MUST
   agree with the trailing signature.
@@ -59,9 +81,11 @@ one Symmetrically Encrypted Integrity Protected Data packet (tag 18, version 1)
   ECDSA (19) or EdDSALegacy (22) and SHA-256, SHA-384 or SHA-512 (8, 9, 10).
   Use a digest appropriate for the key. Text-mode signatures can canonicalize
   newlines and MUST be rejected.
-- Old and new packet headers with definite lengths are allowed. New-format
-  partial lengths are allowed only on tags 18 and 11 per RFC 4880 §4.2.2.4.
-  Reject other packet sequences, including compression, passphrase session
+- Old and new packet headers with definite lengths are allowed. Every
+  RFC-4880-valid new-format partial body length is allowed on tags 11, 18 and
+  20, including a one-byte first chunk. Fixed-size packets such as tag 1 do not
+  permit partial lengths in this profile.
+- Reject other packet sequences, including compression, passphrase session
   keys (even alongside public-key recipients), nesting, extra signatures,
   unauthenticated encryption and trailing packets.
 

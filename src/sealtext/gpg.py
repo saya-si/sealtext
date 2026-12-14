@@ -19,8 +19,9 @@ from .core import (
 from .envelope import (
     HASH_ALGORITHMS,
     SIGNATURE_ALGORITHMS,
+    EncryptedEnvelope,
     check_signed_message,
-    encrypted_recipients,
+    encrypted_envelope,
     read_armor,
 )
 from .recipients import Certificate, certificates, compare_recipients
@@ -42,6 +43,7 @@ class VerifiedObject:
     signer_primary_fingerprint: str
     ciphertext_sha256: str
     outer_recipient_key_ids: tuple[str, ...]
+    outer_encryption_profile: str
     recipient_comparison: dict[str, object]
 
     def close(self) -> None:
@@ -62,6 +64,7 @@ class VerifiedObject:
             "verified_signer_fingerprint": self.signer_primary_fingerprint,
             "verified_signing_key_fingerprint": self.signing_key_fingerprint,
             "outer_recipient_key_ids": list(self.outer_recipient_key_ids),
+            "outer_encryption_profile": self.outer_encryption_profile,
             "recipient_comparison": self.recipient_comparison,
             "ciphertext_sha256": f"sha256:{self.ciphertext_sha256}",
             "body_sha256": f"sha256:{self.parsed.body_sha256}",
@@ -221,8 +224,10 @@ def seal_to_stream(
         ):
             raise CryptoError("GnuPG did not produce the requested binary signature")
         read_armor(armor, packets)
-        ids = encrypted_recipients(packets)
-        if compare_recipients(recipients, ids, local)["status"] != "consistent":
+        envelope = encrypted_envelope(packets)
+        if compare_recipients(
+            recipients, envelope.recipient_key_ids, local
+        )["status"] != "consistent":
             raise CryptoError("GnuPG did not encrypt to the requested visible recipients")
         armor.seek(0)
         while chunk := armor.read(CHUNK_SIZE):
@@ -242,6 +247,33 @@ def _parse_valid_signature(records: Status) -> tuple[str, str]:
         raise VerificationError("invalid verified signing or primary fingerprint") from exc
 
 
+def _check_encryption_status(envelope: EncryptedEnvelope, records: Status) -> None:
+    """Bind GnuPG's verified cipher status to the parsed outer profile."""
+    for tag in ("DECRYPTION_KEY", "DECRYPTION_OKAY", "GOODMDC", "END_DECRYPTION"):
+        _one(records, tag)
+    info = _one(records, "DECRYPTION_INFO")
+    if envelope.profile == "seipd-v1-mdc":
+        valid = (
+            len(info) >= 2
+            and info[0] == "2"
+            and info[1] in {"7", "8", "9"}
+            and info[2:] in ([], ["0"])
+        )
+    elif envelope.profile == "aead-v1-ocb":
+        valid = (
+            len(info) == 3
+            and info[0] == "0"
+            and info[1] == str(envelope.cipher_algorithm)
+            and info[2] == str(envelope.aead_algorithm)
+        )
+    else:  # Defensive: encrypted_envelope() only constructs supported profiles.
+        valid = False
+    if not valid:
+        raise VerificationError(
+            f"GnuPG encryption status does not match {envelope.profile}"
+        )
+
+
 def decrypt_and_verify(
     *,
     input_stream: BinaryIO,
@@ -253,19 +285,12 @@ def decrypt_and_verify(
         _memfile("sealtext-verified-plaintext") as plaintext,
     ):
         digest = read_armor(input_stream, packets)
-        recipient_ids = encrypted_recipients(packets)
+        envelope = encrypted_envelope(packets)
 
         # Unwrap once so we can enforce the inner packet profile without
         # asking GnuPG to decompress or recursively decrypt arbitrary input.
         records = _run_gpg(gpg_bin, ["--no-armor", "--unwrap", "--decrypt"], packets, signed)
-        for tag in ("DECRYPTION_KEY", "DECRYPTION_OKAY", "GOODMDC", "END_DECRYPTION"):
-            _one(records, tag)
-        info = _one(records, "DECRYPTION_INFO")
-        if (
-            len(info) < 2 or info[0] != "2" or info[1] not in {"7", "8", "9"}
-            or info[2:] not in ([], ["0"])
-        ):
-            raise VerificationError("expected integrity-protected AES ciphertext")
+        _check_encryption_status(envelope, records)
 
         signing_id = check_signed_message(signed)
         records = _run_gpg(gpg_bin, ["--no-armor", "--decrypt"], signed, plaintext)
@@ -281,13 +306,16 @@ def decrypt_and_verify(
             )
 
         declared = parsed.headers["recipient-fingerprints"].split(",")
-        comparison = compare_recipients(declared, recipient_ids, _local_certificates(gpg_bin))
+        comparison = compare_recipients(
+            declared, envelope.recipient_key_ids, _local_certificates(gpg_bin)
+        )
         return VerifiedObject(
             fd=os.dup(plaintext.fileno()),
             parsed=parsed,
             signing_key_fingerprint=signing_fingerprint,
             signer_primary_fingerprint=primary_fingerprint,
             ciphertext_sha256=digest,
-            outer_recipient_key_ids=recipient_ids,
+            outer_recipient_key_ids=envelope.recipient_key_ids,
+            outer_encryption_profile=envelope.profile,
             recipient_comparison=comparison,
         )

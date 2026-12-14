@@ -35,3 +35,23 @@ jobs:
         if: matrix.python-version == '3.13'
         working-directory: tests/interop
         run: npm ci --ignore-scripts && npm test
+
+  gpg-2-4-4:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    steps:
+      - name: Install compatibility runtime
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git gnupg nodejs npm python3
+      - uses: actions/checkout@v4
+      - name: Confirm pinned GnuPG
+        run: gpg --version | head -n 1 | grep -F '2.4.4'
+      - name: Exercise legacy AEAD-emitting backend
+        env:
+          PYTHONPATH: src
+        run: python3 -m unittest discover -s tests -v
+      - name: Exchange legacy AEAD messages with OpenPGP.js
+        working-directory: tests/interop
+        run: npm ci --ignore-scripts && npm test

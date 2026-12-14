@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import BinaryIO
 
 from .core import FormatError
@@ -14,6 +15,16 @@ from .core import FormatError
 # RFC 4880 algorithm numbers, with the widely deployed EdDSALegacy signature.
 SIGNATURE_ALGORITHMS = {1, 19, 22}
 HASH_ALGORITHMS = {8, 9, 10}
+
+
+@dataclass(frozen=True)
+class EncryptedEnvelope:
+    """Authenticated-encryption framing visible outside the signed payload."""
+
+    recipient_key_ids: tuple[str, ...]
+    profile: str
+    cipher_algorithm: int
+    aead_algorithm: int | None = None
 
 
 def _crc24(crc: int, data: bytes) -> int:
@@ -102,7 +113,7 @@ def _packets(stream: BinaryIO) -> Iterator[tuple[int, bytes]]:
         if first & 0x40:
             tag = first & 63
             size, partial = _length(stream)
-            if partial and (tag not in (11, 18) or size < 512):
+            if partial and tag not in (11, 18, 20):
                 raise FormatError("invalid partial OpenPGP length")
         else:
             tag = (first >> 2) & 15
@@ -111,33 +122,65 @@ def _packets(stream: BinaryIO) -> Iterator[tuple[int, bytes]]:
             size = int.from_bytes(_read(stream, 1 << (first & 3)), "big")
             partial = False
 
-        prefix = _read(stream, min(size, 14))
-        stream.seek(size - len(prefix), os.SEEK_CUR)
-        while partial:
+        # A partial packet may begin with a one-byte chunk. Accumulate a small
+        # prefix across chunks rather than assuming the first chunk contains
+        # the packet's complete fixed header. Never allocate the packet body.
+        prefix = bytearray()
+        while True:
+            take = min(size, 14 - len(prefix))
+            if take:
+                prefix.extend(_read(stream, take))
+            stream.seek(size - take, os.SEEK_CUR)
+            if not partial:
+                break
             size, partial = _length(stream)
-            stream.seek(size, os.SEEK_CUR)
         if stream.tell() > end:
             raise FormatError("truncated OpenPGP packet body")
-        yield tag, prefix
+        yield tag, bytes(prefix)
     stream.seek(0)
 
 
-def encrypted_recipients(stream: BinaryIO) -> tuple[str, ...]:
-    """Require one or more v3 PKESKs followed by exactly one v1 SEIPD."""
-    recipients = []
-    encrypted = False
+def encrypted_envelope(stream: BinaryIO) -> EncryptedEnvelope:
+    """Require public-key recipients and one supported encrypted-data packet.
+
+    GnuPG 2.4.4 can emit the pre-RFC-9580 tag-20 OCB packet when a certificate
+    advertises AEAD, even under ``--rfc4880``. Later GnuPG versions commonly
+    emit the RFC-4880 tag-18 MDC packet for the same operation. Sealtext 1
+    accepts both as outer carriers; GnuPG still performs the cryptographic
+    integrity check before any signed payload is parsed or released.
+    """
+    recipients: list[str] = []
+    profile: tuple[str, int, int | None] | None = None
     for tag, header in _packets(stream):
-        if not encrypted and tag == 1 and len(header) >= 10 and header[0] == 3:
+        if profile is None and tag == 1 and len(header) >= 10 and header[0] == 3:
             if header[9] not in (1, 18):
                 raise FormatError("expected RSA or ECDH recipient")
             recipients.append(header[1:9].hex().upper())
-        elif not encrypted and tag == 18 and header.startswith(b"\x01"):
-            encrypted = True
+        elif profile is None and tag == 18 and header.startswith(b"\x01"):
+            profile = ("seipd-v1-mdc", 0, None)
+        elif (
+            profile is None
+            and tag == 20
+            and len(header) >= 4
+            and header[0] == 1
+            and header[1] in (7, 8, 9)
+            and header[2] == 2
+            and header[3] <= 56
+        ):
+            # Draft AEAD Encrypted Data Packet v1, OCB mode. This is the packet
+            # emitted by GnuPG 2.4.4 for AEAD-advertising v4 certificates.
+            profile = ("aead-v1-ocb", header[1], header[2])
         else:
             raise FormatError("unsupported OpenPGP envelope packet")
-    if not recipients or not encrypted:
+    if not recipients or profile is None:
         raise FormatError("expected public-key recipients and integrity-protected ciphertext")
-    return tuple(recipients)
+    name, cipher, aead = profile
+    return EncryptedEnvelope(tuple(recipients), name, cipher, aead)
+
+
+def encrypted_recipients(stream: BinaryIO) -> tuple[str, ...]:
+    """Compatibility helper returning the visible recipient key IDs only."""
+    return encrypted_envelope(stream).recipient_key_ids
 
 
 def check_signed_message(stream: BinaryIO) -> str:

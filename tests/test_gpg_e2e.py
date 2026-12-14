@@ -48,6 +48,7 @@ class GpgEndToEndTests(unittest.TestCase):
 
         cls.base_env = os.environ.copy()
         cls.base_env["PYTHONPATH"] = str(ROOT / "src")
+        cls.gpg_version = subprocess.check_output(["gpg", "--version"], text=True).splitlines()[0]
 
         cls._generate_identity(cls.alice_home, "Alice Test <alice@sealtext.invalid>")
         cls._generate_identity(cls.bob_home, "Bob Test <bob@sealtext.invalid>")
@@ -177,6 +178,12 @@ class GpgEndToEndTests(unittest.TestCase):
         self.assertEqual(metadata["verified_signer_fingerprint"], self.alice_fpr)
         self.assertEqual(metadata["verified_signing_key_fingerprint"], self.alice_signing_fpr)
         self.assertIn(self.bob_encryption_fpr[-16:], metadata["outer_recipient_key_ids"])
+        self.assertIn(
+            metadata["outer_encryption_profile"],
+            {"seipd-v1-mdc", "aead-v1-ocb"},
+        )
+        if " 2.4.4" in self.gpg_version:
+            self.assertEqual(metadata["outer_encryption_profile"], "aead-v1-ocb")
         self.assertEqual(metadata["recipient_comparison"]["status"], "consistent")
         self.assertEqual(metadata["headers"]["issuer-fingerprint"], self.alice_fpr)
         self.assertEqual(
