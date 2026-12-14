@@ -1,0 +1,11 @@
+sealtext/1
+content-type: text/plain; charset=utf-8
+created-at: 1800000000
+issuer-fingerprint: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+kind: note
+object-id: urn:uuid:00000000-0000-4000-8000-000000000001
+recipient-fingerprints: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+target: project:sealtext-vector
+version: 1
+
+hello, sealtext

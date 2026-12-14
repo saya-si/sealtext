@@ -1,0 +1,186 @@
+# Sealtext
+
+**Portable signed, recipient-encrypted text for arbitrary storage and UI contexts.**
+
+Sealtext treats ciphertext as a composable text type rather than as content trapped inside a particular vault application. A sealed object can live in a Grist cell, file, email, issue, note, database field, clipboard, QR code, or any other carrier that preserves text.
+
+```text
+seal here   ·   inspect here   ·   read here   ·   use here   ·   carry anywhere
+```
+
+Sealtext is **not primarily a password manager**. Passwords, tokens, recovery codes, private notes, form values, inter-agent messages, and other small text values are applications of the same primitive.
+
+> **Status: pre-alpha research implementation. Do not entrust production secrets to it yet.** The format, command line, and security properties are under active design and have not received an independent security review.
+
+## Why
+
+Conventional encrypted applications bind confidentiality to a maintained place: a password manager, chat service, note system, or database. Sealtext binds confidentiality and authenticated context to the object itself:
+
+```text
+untrusted storage or transport
+        +
+signed multi-recipient ciphertext
+        +
+local keys and release policy
+```
+
+The storage layer remains responsible for availability and synchronization. It need not be trusted with plaintext or authorship.
+
+## Interaction primitives
+
+The command-line core establishes the cryptographic semantics. Desktop adapters can expose them as ordinary computer-use operations:
+
+- **type-ciphertext** — seal selected plaintext and replace it with portable ciphertext;
+- **read-ciphertext** — verify selected ciphertext and reveal it transiently;
+- **copy-ciphertext-as-plaintext** — explicit degraded mode for applications that cannot accept direct insertion;
+- **use-ciphertext** — pass verified plaintext directly to a local sink, input field, process, or constrained broker;
+- **carry / forward** — move the exact ciphertext without decrypting it;
+- **grant / rekey** — decrypt locally and create a new signed object for a changed recipient set.
+
+An Fcitx5/Wayland adapter is planned. The initial core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
+
+## Two different authority classes
+
+Sealtext distinguishes two structures that user interfaces often blur:
+
+1. **Readable sealed text.** A person or agent is an OpenPGP recipient and can decrypt, reveal, copy, or use the body.
+2. **Capability-only sealed text.** Only a constrained broker or hardware-backed service holds the decryption key. A caller may request a permitted operation such as “insert this value into that authenticated field” without receiving the plaintext.
+
+The second property cannot be created by hiding a button from someone who already owns a decryption key. It requires a separately constrained recipient and operation surface.
+
+## Current implementation
+
+The reference CLI uses:
+
+- GnuPG/OpenPGP for signing and multi-recipient encryption;
+- exact full key fingerprints rather than names or short key IDs;
+- a canonical signed `sealtext/1` inner payload;
+- Linux `memfd_create` for verified plaintext staging, with no silent disk-temporary fallback;
+- no third-party Python runtime dependencies.
+
+Requirements:
+
+- Linux;
+- Python 3.11 or newer;
+- GnuPG 2.2 or newer.
+
+## Quick start
+
+Install from a local checkout:
+
+```bash
+python -m pip install --user .
+```
+
+Find complete primary-key fingerprints:
+
+```bash
+gpg --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10 }'
+```
+
+Seal UTF-8 text for two recipients and sign it as the issuer:
+
+```bash
+printf '%s' 'a private value' |
+  sealtext seal \
+    --signer ALICE_PRIMARY_FINGERPRINT \
+    --recipient ALICE_PRIMARY_FINGERPRINT \
+    --recipient BOB_PRIMARY_FINGERPRINT \
+    --kind note \
+    --target 'project:example' \
+  > value.seal
+```
+
+Inspect authenticated metadata without releasing the body:
+
+```bash
+sealtext inspect < value.seal
+```
+
+Release plaintext explicitly into a pipe:
+
+```bash
+sealtext open --stdout \
+  --expect-kind note \
+  --expect-target 'project:example' \
+  < value.seal |
+  some-local-consumer
+```
+
+Deliver plaintext only to a child process's standard input, without a shell or plaintext stdout:
+
+```bash
+sealtext use \
+  --expect-target 'project:example' \
+  -- some-local-consumer --mode ingest \
+  < value.seal
+```
+
+`open` refuses interactive terminal disclosure unless `--allow-terminal` is also present. `seal` refuses echoed terminal input unless `--prompt` is requested.
+
+## Object shape
+
+The outer object is an ASCII-armored, signed-and-encrypted OpenPGP message. The signed inner payload is canonical UTF-8 text:
+
+```text
+sealtext/1
+content-type: text/plain; charset=utf-8
+created-at: 1800000000
+issuer-fingerprint: <PRIMARY_FINGERPRINT>
+kind: note
+object-id: urn:uuid:...
+recipient-fingerprints: <FINGERPRINT>,<FINGERPRINT>
+target: project:example
+version: 1
+
+<body bytes begin here>
+```
+
+Headers are sorted, unique, and signed together with the exact body. See [`docs/sealtext-1.md`](docs/sealtext-1.md) for the normative draft.
+
+## What the recipient declaration means
+
+The signed `recipient-fingerprints` field records the issuer's authenticated intended recipient set. It is not proof that no additional hidden OpenPGP recipient exists, and it cannot prevent an authorized plaintext holder from disclosing the body. Clients can compare visible outer recipient key IDs where available, but exclusivity ultimately requires capability-only key custody.
+
+## Revocation and history
+
+Deleting a recipient from a new version does not make old ciphertext undecryptable. Storage systems may retain old versions indefinitely. When semantic revocation matters, rotate or invalidate the underlying value as well as producing a newly sealed object.
+
+## Security boundaries
+
+Sealtext protects text before an authorized release boundary. It does not protect against:
+
+- a compromised endpoint, input method, broker, target application, or recipient account;
+- intentional disclosure by a readable recipient;
+- storage deletion or denial of service;
+- rollback to an older still-valid object unless an external monotonic witness is maintained;
+- plaintext persistence introduced by a downstream consumer;
+- memory capture or swapping on the local endpoint.
+
+Read [`docs/threat-model.md`](docs/threat-model.md) and [`SECURITY.md`](SECURITY.md) before experimenting with sensitive material.
+
+## Development
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
+The end-to-end tests generate disposable OpenPGP identities and verify:
+
+- two-recipient decryption;
+- issuer-signature binding;
+- canonical payload parsing;
+- target guards before plaintext release;
+- direct child-process delivery;
+- rejection of modified ciphertext.
+
+## Roadmap
+
+- stabilize the `sealtext/1` draft and interoperability vectors;
+- add rekey/grant with explicit provenance and supersession;
+- build an Fcitx5 adapter for selection replacement, transient reveal, and direct commit;
+- define a capability-only local broker protocol;
+- add optional storage adapters, including Grist, without making storage cryptographically trusted;
+- perform clean-machine key recovery and independent security review.
+
+Licensed under Apache-2.0.

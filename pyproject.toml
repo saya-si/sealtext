@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sealtext"
+version = "0.1.0a0"
+description = "Portable signed, recipient-encrypted text for arbitrary storage and UI contexts"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+authors = [{name = "Saya", email = "saya@mindey.com"}]
+keywords = ["openpgp", "encryption", "ciphertext", "cli", "fcitx", "wayland"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Environment :: Console",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Security :: Cryptography",
+  "Topic :: Utilities",
+]
+dependencies = []
+
+[project.scripts]
+sealtext = "sealtext.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/saya-si/sealtext"
+Repository = "https://github.com/saya-si/sealtext"
+Issues = "https://github.com/saya-si/sealtext/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]

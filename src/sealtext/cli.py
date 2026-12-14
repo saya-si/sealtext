@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import argparse
+import getpass
+import io
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Sequence
+
+from . import __version__
+from .core import (
+    FormatError,
+    PlatformError,
+    PolicyError,
+    SealtextError,
+    build_headers,
+    check_expectations,
+    copy_body,
+    open_body,
+)
+from .gpg import CryptoError, VerificationError, decrypt_and_verify, seal_to_stream
+
+EXIT_CRYPTO = 3
+EXIT_VERIFICATION = 4
+EXIT_POLICY = 5
+EXIT_PLATFORM = 6
+
+
+def _add_expectations(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--expect-kind", help="require an exact signed kind value")
+    parser.add_argument("--expect-target", help="require an exact signed target value")
+    parser.add_argument("--expect-object-id", help="require an exact signed object-id")
+    parser.add_argument(
+        "--expect-issuer",
+        help="require the verified issuer to match this full OpenPGP fingerprint",
+    )
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sealtext",
+        description=(
+            "Produce and consume portable, signed, recipient-encrypted UTF-8 text. "
+            "Sealtext is a ciphertext primitive, not a password manager."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"sealtext {__version__}")
+    parser.add_argument(
+        "--gpg",
+        default=os.environ.get("SEALTEXT_GPG", "gpg"),
+        help="GnuPG executable (default: %(default)s; env: SEALTEXT_GPG)",
+    )
+
+    commands = parser.add_subparsers(dest="command_name", required=True)
+
+    seal = commands.add_parser(
+        "seal",
+        help="sign and encrypt UTF-8 text from standard input",
+    )
+    seal.add_argument(
+        "-r",
+        "--recipient",
+        action="append",
+        required=True,
+        help="full OpenPGP recipient fingerprint; repeat for multiple recipients",
+    )
+    seal.add_argument(
+        "-s", "--signer", required=True, help="full OpenPGP issuer fingerprint"
+    )
+    seal.add_argument("--kind", default="text", help="signed semantic kind token")
+    seal.add_argument(
+        "--target",
+        default="unspecified",
+        help="signed use/storage context; adapters can enforce this before release",
+    )
+    seal.add_argument("--object-id", help="stable absolute URI; defaults to a UUID URN")
+    seal.add_argument("--object-version", type=int, default=1, help="positive object version")
+    seal.add_argument(
+        "--supersedes", help="sha256:<digest> of the object this one supersedes"
+    )
+    seal.add_argument(
+        "--prompt",
+        action="store_true",
+        help="read one line without terminal echo instead of reading standard input",
+    )
+
+    inspect = commands.add_parser(
+        "inspect",
+        help="decrypt and verify, then print authenticated metadata without the body",
+    )
+    inspect.add_argument(
+        "--compact", action="store_true", help="emit compact JSON instead of indented JSON"
+    )
+
+    open_parser = commands.add_parser(
+        "open",
+        aliases=["read"],
+        help="decrypt, verify, and explicitly release plaintext to standard output",
+    )
+    open_parser.add_argument(
+        "--stdout",
+        action="store_true",
+        help="required acknowledgement that plaintext will be written to standard output",
+    )
+    open_parser.add_argument(
+        "--allow-terminal",
+        action="store_true",
+        help="allow plaintext output when standard output is an interactive terminal",
+    )
+    _add_expectations(open_parser)
+
+    use = commands.add_parser(
+        "use",
+        help="decrypt and verify, then pass plaintext only to a child process on stdin",
+    )
+    _add_expectations(use)
+    use.add_argument(
+        "child_command",
+        nargs=argparse.REMAINDER,
+        help="child command after --; no shell is used",
+    )
+
+    return parser
+
+
+def _expectations(args: argparse.Namespace) -> dict[str, str | None]:
+    return {
+        "expected_kind": getattr(args, "expect_kind", None),
+        "expected_target": getattr(args, "expect_target", None),
+        "expected_object_id": getattr(args, "expect_object_id", None),
+        "expected_issuer": getattr(args, "expect_issuer", None),
+    }
+
+
+def _run_seal(args: argparse.Namespace) -> int:
+    headers = build_headers(
+        issuer_fingerprint=args.signer,
+        recipient_fingerprints=args.recipient,
+        kind=args.kind,
+        target=args.target,
+        object_id=args.object_id,
+        version=args.object_version,
+        supersedes=args.supersedes,
+    )
+
+    if args.prompt:
+        body: io.BytesIO | object = io.BytesIO(
+            getpass.getpass("Plaintext: ").encode("utf-8")
+        )
+    else:
+        if sys.stdin.isatty():
+            raise PolicyError(
+                "refusing echoed interactive plaintext; pipe/redirect UTF-8 text or use --prompt"
+            )
+        body = sys.stdin.buffer
+
+    seal_to_stream(
+        headers=headers,
+        body_stream=body,  # type: ignore[arg-type]
+        output_stream=sys.stdout.buffer,
+        gpg_bin=args.gpg,
+    )
+    return 0
+
+
+def _run_inspect(args: argparse.Namespace) -> int:
+    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
+        if args.compact:
+            json.dump(
+                verified.metadata(),
+                sys.stdout,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        else:
+            json.dump(
+                verified.metadata(),
+                sys.stdout,
+                ensure_ascii=False,
+                sort_keys=True,
+                indent=2,
+            )
+        sys.stdout.write("\n")
+    return 0
+
+
+def _run_open(args: argparse.Namespace) -> int:
+    if not args.stdout:
+        raise PolicyError("open requires --stdout to make plaintext release explicit")
+    if sys.stdout.isatty() and not args.allow_terminal:
+        raise PolicyError(
+            "refusing to reveal plaintext in an interactive terminal without --allow-terminal"
+        )
+
+    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
+        check_expectations(verified.parsed, **_expectations(args))
+        copy_body(verified.fd, verified.parsed, sys.stdout.buffer)
+    return 0
+
+
+def _run_use(args: argparse.Namespace) -> int:
+    command = list(args.child_command)
+    if command and command[0] == "--":
+        command.pop(0)
+    if not command:
+        raise PolicyError("use requires a child command after --")
+
+    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
+        check_expectations(verified.parsed, **_expectations(args))
+        with open_body(verified.fd, verified.parsed) as plaintext:
+            try:
+                result = subprocess.run(command, stdin=plaintext, check=False)
+            except FileNotFoundError as exc:
+                raise PolicyError(f"child executable not found: {command[0]}") from exc
+    return int(result.returncode)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command_name == "seal":
+            return _run_seal(args)
+        if args.command_name == "inspect":
+            return _run_inspect(args)
+        if args.command_name in {"open", "read"}:
+            return _run_open(args)
+        if args.command_name == "use":
+            return _run_use(args)
+        parser.error(f"unknown command: {args.command_name}")
+    except VerificationError as exc:
+        print(f"sealtext: verification failed: {exc}", file=sys.stderr)
+        return EXIT_VERIFICATION
+    except CryptoError as exc:
+        print(f"sealtext: cryptographic operation failed: {exc}", file=sys.stderr)
+        return EXIT_CRYPTO
+    except PolicyError as exc:
+        print(f"sealtext: policy refused operation: {exc}", file=sys.stderr)
+        return EXIT_POLICY
+    except PlatformError as exc:
+        print(f"sealtext: unsupported platform: {exc}", file=sys.stderr)
+        return EXIT_PLATFORM
+    except FormatError as exc:
+        print(f"sealtext: invalid object or argument: {exc}", file=sys.stderr)
+        return EXIT_VERIFICATION
+    except SealtextError as exc:
+        print(f"sealtext: {exc}", file=sys.stderr)
+        return EXIT_CRYPTO
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        return 141
+    except KeyboardInterrupt:
+        print("sealtext: interrupted", file=sys.stderr)
+        return 130
+
+    return 2
