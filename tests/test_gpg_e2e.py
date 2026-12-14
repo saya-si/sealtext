@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -8,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from sealtext.core import build_headers, canonical_prefix
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,8 +51,10 @@ class GpgEndToEndTests(unittest.TestCase):
 
         cls._generate_identity(cls.alice_home, "Alice Test <alice@sealtext.invalid>")
         cls._generate_identity(cls.bob_home, "Bob Test <bob@sealtext.invalid>")
-        cls.alice_fpr = cls._fingerprint(cls.alice_home)
-        cls.bob_fpr = cls._fingerprint(cls.bob_home)
+        cls.alice_fpr = cls._fingerprints(cls.alice_home)[0]
+        cls.bob_fpr, cls.bob_encryption_fpr = cls._fingerprints(cls.bob_home)
+        cls._gpg(cls.alice_home, "--quick-add-key", cls.alice_fpr, "ed25519", "sign", "0")
+        cls.alice_signing_fpr = cls._fingerprints(cls.alice_home)[-1]
 
         alice_public = cls._gpg(cls.alice_home, "--armor", "--export", cls.alice_fpr)
         bob_public = cls._gpg(cls.bob_home, "--armor", "--export", cls.bob_fpr)
@@ -88,13 +93,11 @@ class GpgEndToEndTests(unittest.TestCase):
         cls._gpg(home, "--quick-generate-key", user_id, "future-default", "default", "0")
 
     @classmethod
-    def _fingerprint(cls, home: Path) -> str:
-        output = cls._gpg(home, "--with-colons", "--list-keys").decode()
-        for line in output.splitlines():
-            fields = line.split(":")
-            if fields[0] == "fpr":
-                return fields[9]
-        raise AssertionError("no fingerprint in test keyring")
+    def _fingerprints(cls, home: Path) -> list[str]:
+        output = cls._gpg(home, "--with-colons", "--with-subkey-fingerprint", "--list-keys")
+        return [
+            line.split(":")[9] for line in output.decode().splitlines() if line.startswith("fpr:")
+        ]
 
     def _seal(self, body: bytes) -> bytes:
         result = subprocess.run(
@@ -135,6 +138,31 @@ class GpgEndToEndTests(unittest.TestCase):
             check=False,
         )
 
+    def _inspect(self, ciphertext: bytes) -> dict:
+        result = self._cli(self.bob_home, ["inspect"], ciphertext)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        return json.loads(result.stdout)
+
+    def _payload(self, recipient: str, body: bytes, *, issuer: str | None = None) -> bytes:
+        headers = build_headers(
+            issuer_fingerprint=issuer or self.alice_fpr, recipient_fingerprints=[recipient]
+        )
+        return canonical_prefix(headers) + body
+
+    def _encrypt(self, payload: bytes, *options: str) -> bytes:
+        # Use GnuPG directly to vary the envelope independently of the signed declaration.
+        return self._gpg(
+            self.alice_home,
+            "--trust-model", "always",
+            "--compress-algo", "none",
+            "--armor",
+            "--local-user", self.alice_signing_fpr + "!",
+            "--recipient", self.bob_fpr,
+            *options,
+            "--encrypt",
+            input_data=payload,
+        )
+
     def test_two_recipients_can_open_and_signature_is_bound(self) -> None:
         body = "shared encrypted text — not specifically a password".encode()
         ciphertext = self._seal(body)
@@ -144,17 +172,80 @@ class GpgEndToEndTests(unittest.TestCase):
         self.assertEqual(opened.returncode, 0, opened.stderr.decode(errors="replace"))
         self.assertEqual(opened.stdout, body)
 
-        inspected = self._cli(self.bob_home, ["inspect"], ciphertext)
-        self.assertEqual(inspected.returncode, 0, inspected.stderr.decode(errors="replace"))
-        metadata = json.loads(inspected.stdout)
+        metadata = self._inspect(ciphertext)
         self.assertEqual(metadata["format"], "sealtext/1")
         self.assertEqual(metadata["verified_signer_fingerprint"], self.alice_fpr)
+        self.assertEqual(metadata["verified_signing_key_fingerprint"], self.alice_signing_fpr)
+        self.assertIn(self.bob_encryption_fpr[-16:], metadata["outer_recipient_key_ids"])
+        self.assertEqual(metadata["recipient_comparison"]["status"], "consistent")
         self.assertEqual(metadata["headers"]["issuer-fingerprint"], self.alice_fpr)
         self.assertEqual(
             metadata["headers"]["recipient-fingerprints"],
             ",".join(sorted([self.alice_fpr, self.bob_fpr])),
         )
         self.assertEqual(metadata["body_bytes"], len(body))
+
+    def test_partial_packets_and_crlf_armor_without_crc(self) -> None:
+        # Force streaming packet lengths and split a UTF-8 character at the 64 KiB boundary.
+        body = b"x" * 65535 + "🌐\r\nend".encode()
+        lines = self._seal(body).splitlines()
+        ciphertext = b"\r\n".join(line for line in lines if not line.startswith(b"="))
+        opened = self._cli(self.bob_home, ["open", "--stdout"], ciphertext)
+        self.assertEqual(opened.returncode, 0, opened.stderr.decode(errors="replace"))
+        self.assertEqual(opened.stdout, body)
+
+    def test_seal_requires_primary_fingerprints(self) -> None:
+        for signer, recipient in (
+            (self.alice_signing_fpr, self.bob_fpr),
+            (self.alice_fpr, self.bob_encryption_fpr),
+        ):
+            with self.subTest(signer=signer, recipient=recipient):
+                args = ["seal", "--signer", signer, "--recipient", recipient]
+                result = self._cli(self.alice_home, args, b"private body")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+
+    def test_visible_recipient_mismatch_is_advisory(self) -> None:
+        body = b"private body"
+        ciphertext = self._encrypt(self._payload(self.alice_fpr, body), "--sign")
+        comparison = self._inspect(ciphertext)["recipient_comparison"]
+        self.assertEqual(comparison["status"], "mismatch")
+        self.assertEqual(comparison["unmatched_visible_key_ids"], [self.bob_encryption_fpr[-16:]])
+        self.assertEqual(comparison["missing_recipient_fingerprints"], [self.alice_fpr])
+        opened = self._cli(self.bob_home, ["open", "--stdout"], ciphertext)
+        self.assertEqual(opened.returncode, 0, opened.stderr.decode(errors="replace"))
+        self.assertEqual(opened.stdout, body)
+        self.assertIn(b"recipient", opened.stderr.lower())
+        self.assertNotIn(body, opened.stderr)
+
+    def test_hidden_recipient_is_indeterminate(self) -> None:
+        payload = self._payload(self.bob_fpr, b"private body")
+        metadata = self._inspect(self._encrypt(payload, "--sign", "--throw-keyids"))
+        self.assertEqual(metadata["recipient_comparison"]["status"], "indeterminate")
+
+    def test_unsupported_envelopes_release_nothing(self) -> None:
+        payload = self._payload(self.bob_fpr, b"private body")
+        signed = self._encrypt(payload, "--sign")
+        envelopes = {
+            "subkey as issuer": self._encrypt(
+                self._payload(self.bob_fpr, b"private body", issuer=self.alice_signing_fpr), "--sign"
+            ),
+            "text signature": self._encrypt(payload, "--sign", "--textmode"),
+            "compressed": self._encrypt(payload, "--sign", "--compress-algo", "zip"),
+            "unsigned": self._encrypt(payload),
+            "two signatures": self._encrypt(payload, "--sign", "--local-user", self.alice_fpr + "!"),
+            "mixed session keys": self._encrypt(
+                b"test passphrase\n" + payload, "--sign", "--symmetric", "--passphrase-fd", "0"
+            ),
+            "binary": self._gpg(self.alice_home, "--dearmor", input_data=signed),
+            "trailing bytes": signed + b"extra",
+            "two messages": signed + signed,
+        }
+        for case, ciphertext in envelopes.items():
+            with self.subTest(case=case):
+                result = self._cli(self.bob_home, ["open", "--stdout"], ciphertext)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
 
     def test_target_guard_prevents_release(self) -> None:
         ciphertext = self._seal(b"guard me")
@@ -196,16 +287,15 @@ class GpgEndToEndTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
 
     def test_tampered_ciphertext_is_rejected(self) -> None:
-        ciphertext = self._seal(b"tamper evidence")
-        lines = ciphertext.splitlines(keepends=True)
-        for index, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped and not stripped.startswith(b"-") and not stripped.startswith(b"="):
-                replacement = b"A" if stripped[:1] != b"A" else b"B"
-                lines[index] = replacement + line[1:]
-                break
-        tampered = b"".join(lines)
-        result = self._cli(self.bob_home, ["inspect"], tampered)
+        # Omit the optional armor CRC so the cryptographic integrity check runs.
+        packets = self._gpg(self.bob_home, "--dearmor", input_data=self._seal(b"tamper evidence"))
+        damaged = packets[:-1] + bytes([packets[-1] ^ 1])
+        tampered = (
+            b"-----BEGIN PGP MESSAGE-----\n\n"
+            + base64.encodebytes(damaged)
+            + b"-----END PGP MESSAGE-----\n"
+        )
+        result = self._cli(self.bob_home, ["open", "--stdout"], tampered)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
 
