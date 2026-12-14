@@ -120,9 +120,9 @@ sealtext use \
 
 ## Offline Grist exports
 
-The [Grist row adapter](docs/grist.md) stores complete armored objects in a
-six-column `Sealed_Objects` table. It round-trips JSON and CSV locally, checks
-the exact ciphertext digest, and plans upserts by object ID and version.
+The [Grist row adapter](docs/grist.md) extracts six portable fields from
+JSON or CSV exports of a richer table. It supports configurable column IDs,
+checks the exact ciphertext digest, and plans upserts by object ID and version.
 The table remains untrusted. Verify the signed object locally before use.
 
 ## Object shape

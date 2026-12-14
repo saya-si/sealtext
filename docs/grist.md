@@ -1,27 +1,56 @@
 # Offline Grist adapter
 
-`sealtext.grist` maps complete armored objects to plain text fields. It uses
-only the Python standard library. All conversion and planning happens in memory.
+`sealtext.grist` reads and writes complete armored objects using only the
+Python standard library. All conversion and planning happens in memory.
 There is no Grist client, network access, key handling, or decryption in the
 adapter. The same fields can live in another table or in an export file.
 
-## Sealed_Objects
+## Portable fields and Grist columns
 
-Use these six column IDs and set **every column to Text**. Keep the pair
-`(object_id, version)` unique. Choose an opaque, non-sensitive ID.
+A working `Sealed_Objects` table can include aliases, hints, timestamps,
+notes, and verification flags. A Grist view or export can expose just the
+six fields below. The adapter can also read a full table export. It discards
+unrelated metadata before constructing a `SealedRow`. Those extra fields never
+affect integrity checks, upsert decisions, or subsequent exports.
 
-| Column ID | Value |
-|---|---|
-| `object_id` | Stable absolute URI from the signed `object-id`, such as a UUID URN. |
-| `version` | Positive decimal digits without leading zeros. Text preserves large integers. |
-| `ciphertext` | One complete armored PGP message, including the boundary lines and any final newline. |
-| `ciphertext_sha256` | `sha256:` followed by the 64 lowercase hex digits of SHA-256 over the exact armored bytes. |
-| `supersedes` | Digest of the prior armored object in the same form, or the empty string if absent. |
-| `status` | Advisory local label, one of `active`, `superseded`, or `retired`. |
+| Portable field | Grist column ID | Value |
+|---|---|---|
+| `object_id` | `Object_ID` | Stable absolute URI from the signed `object-id`, such as an opaque UUID URN. |
+| `version` | `Version` | Positive integer or canonical decimal text without leading zeros. |
+| `ciphertext` | `Ciphertext` | Complete armored PGP message, including boundary lines and any final newline. |
+| `ciphertext_sha256` | `Ciphertext_SHA256` | `sha256:` followed by 64 lowercase hex digits of SHA-256 over the exact armored bytes. |
+| `supersedes` | `Supersedes_SHA256` | Digest of the prior armored object in the same form, or the empty string if absent. |
+| `status` | `Status` | Advisory token such as `active`, `test`, `compromised`, `superseded`, or `retired`. |
 
-Readers of the table see IDs, sizes, version history, digests, status, and
-anything visible in the OpenPGP envelope. Keep plaintext, body hashes, private
-keys, issuer names, targets, and other sensitive context out of the index.
+Keep the pair `(object_id, version)` unique. Grist JSON can supply `Version`
+as an integer. Booleans and floating-point values are rejected. Use decimal
+text for versions that might lose precision in the carrier. The other five
+values must be text. Status accepts 1–64 characters matching
+`[a-z][a-z0-9_-]{0,63}`. No label or carrier verification flag establishes
+authenticity or authorizes release.
+
+Readers of the table can see every index field and the OpenPGP envelope.
+Keep sensitive hints, plaintext, body hashes, and private keys out of the table.
+
+## Choosing a field map
+
+By default, `import_json` and `import_csv` recognize either spelling in each
+row of the table above. Names are case-sensitive. Each field must have exactly
+one source. For example, a row containing both `Version` and `version` is
+ambiguous even if the two values agree. For an already decoded record,
+call `project_grist_fields(record["fields"])` to obtain a `SealedRow`.
+Use `import_json` on raw JSON to detect duplicate keys before a decoder
+can overwrite them.
+
+The optional `field_map` argument maps all six portable names to distinct
+column IDs. An explicit map requires those exact IDs. Another recognized
+alias for the same field still causes an error. Start from `GRIST_FIELD_MAP`
+to customize individual names.
+
+Exports always contain six text fields. By default they use the lowercase
+portable names accepted by `SealedRow.from_fields()`. Pass a map to either
+export function to select different column IDs. Preserve the original table
+separately if its extra metadata matters.
 
 ## Round trip with dummy armor
 
@@ -33,7 +62,8 @@ cannot be decrypted.
 from hashlib import sha256
 
 from sealtext.grist import (
-    SealedRow, export_csv, export_json, import_csv, import_json, plan_upserts,
+    GRIST_FIELD_MAP, SealedRow, export_csv, export_json, import_csv, import_json,
+    plan_upserts,
 )
 
 dummy = (
@@ -50,6 +80,10 @@ for export, load in ((export_json, import_json), (export_csv, import_csv)):
     assert restored.ciphertext_bytes() == dummy
     assert restored.ciphertext_sha256 == "sha256:" + sha256(dummy).hexdigest()
     assert plan_upserts([restored], [row]) == {row.key: "noop"}
+
+columns = {**GRIST_FIELD_MAP, "object_id": "Ref", "version": "Revision"}
+data = export_json([row], field_map=columns)
+assert import_json(data, field_map=columns) == [row]
 ```
 
 Use `Path.read_bytes()` and `Path.write_bytes()` for both objects and exports.
@@ -59,14 +93,15 @@ Editing a cell or passing it through spreadsheet type inference can change the
 bytes. Keep multiline fields quoted and avoid formula evaluation.
 
 - **JSON** uses the Grist records shape `{"records":[{"fields":{...}}]}`.
-  An optional record `id` is ignored on import. Record numbers are local to
-  one table and are omitted on export.
-- **CSV** has one header row with the six column IDs in any order. The reader
+  Only values inside `fields` can supply the projection. Record IDs and
+  other metadata on the record or document are ignored.
+- **CSV** has one header row containing the required IDs in any order. The reader
   accepts a UTF-8 file BOM. The writer uses CRLF between records. For cells
   larger than Python's `csv.field_size_limit()`, use JSON.
-- **Validation** rejects missing or extra columns, duplicate keys, malformed
-  fields, and checksum mismatches with `ValueError`. The armor boundary check
-  only catches obvious input mistakes. It cannot verify an OpenPGP message.
+- **Validation** rejects missing or ambiguous fields, duplicate CSV headers,
+  duplicate JSON keys, malformed values, and checksum mismatches with
+  `ValueError`. The armor boundary check only catches obvious input mistakes.
+  It cannot verify an OpenPGP message.
 
 ## Idempotent writes
 

@@ -1,4 +1,4 @@
-"""Offline Sealed_Objects rows. Storage checks never authenticate an issuer."""
+"""Portable sealed rows and an offline adapter for untrusted Grist data."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Literal
 
 TABLE = "Sealed_Objects"
@@ -20,7 +21,7 @@ Action = Literal["insert", "noop", "update_status"]
 
 @dataclass(frozen=True)
 class SealedRow:
-    """One immutable object version with an advisory storage status."""
+    """Portable projection of one immutable object version and its advisory status."""
 
     object_id: str
     version: int
@@ -40,7 +41,7 @@ class SealedRow:
             raise ValueError("version must be a positive integer")
         if self.supersedes and not _DIGEST.fullmatch(self.supersedes):
             raise ValueError("invalid supersedes digest")
-        if self.status not in ("active", "superseded", "retired"):
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", self.status):
             raise ValueError("invalid storage status")
 
         # Catch accidental non-armored input. Only inspect the boundaries here.
@@ -87,8 +88,9 @@ class SealedRow:
 
     @classmethod
     def from_fields(cls, fields: Mapping[str, str]) -> SealedRow:
+        """Validate exactly the portable six text fields, without carrier metadata."""
         if set(fields) != set(COLUMNS) or not all(isinstance(v, str) for v in fields.values()):
-            raise ValueError("expected exactly the six Sealed_Objects text columns")
+            raise ValueError("expected exactly the six portable text fields")
         if not re.fullmatch(r"[1-9][0-9]*", fields["version"]):
             raise ValueError("version must be canonical positive decimal text")
         row = cls(
@@ -149,8 +151,87 @@ def check_witness(
         raise ValueError("different ciphertext at locally witnessed version")
 
 
-def export_json(rows: Iterable[SealedRow]) -> bytes:
-    records = [{"fields": row.to_fields()} for row in _index(rows).values()]
+# Field maps always point from portable names to carrier column IDs.
+GRIST_FIELD_MAP = MappingProxyType(
+    {
+        "object_id": "Object_ID",
+        "version": "Version",
+        "ciphertext": "Ciphertext",
+        "ciphertext_sha256": "Ciphertext_SHA256",
+        "supersedes": "Supersedes_SHA256",
+        "status": "Status",
+    }
+)
+_PORTABLE_MAP = MappingProxyType({name: name for name in COLUMNS})
+
+
+def _validate_map(field_map: Mapping[str, str]) -> None:
+    if set(field_map) != set(COLUMNS):
+        raise ValueError("field map must cover exactly the six portable fields")
+    for name, column in field_map.items():
+        if (
+            not isinstance(column, str)
+            or not column.strip()
+            or re.search(r"[\0\r\n\ufeff]", column)
+        ):
+            raise ValueError("invalid column ID in field map")
+        reserved = column in COLUMNS or column in GRIST_FIELD_MAP.values()
+        if reserved and column not in (name, GRIST_FIELD_MAP[name]):
+            raise ValueError("field map assigns another field's reserved column ID")
+    if len(set(field_map.values())) != len(COLUMNS):
+        raise ValueError("duplicate column ID in field map")
+
+
+def _resolve_columns(
+    columns: Iterable[str], field_map: Mapping[str, str] | None
+) -> dict[str, str]:
+    """Require one unambiguous source for each field, even with an explicit map."""
+    available = set(columns)
+    resolved = {}
+    for name, grist_id in GRIST_FIELD_MAP.items():
+        aliases = {name, grist_id}
+        if field_map is not None:
+            aliases.add(field_map[name])
+        matches = aliases & available
+        if len(matches) > 1:
+            raise ValueError(f"ambiguous columns for {name}")
+        if not matches or (field_map is not None and field_map[name] not in matches):
+            raise ValueError(f"missing column for {name}")
+        resolved[name] = matches.pop()
+    return resolved
+
+
+def project_grist_fields(
+    fields: Mapping[str, object], *, field_map: Mapping[str, str] | None = None
+) -> SealedRow:
+    """Extract one portable row from a Grist record's fields dictionary."""
+    if field_map is not None:
+        _validate_map(field_map)
+    return _project(fields, _resolve_columns(fields, field_map))
+
+
+def _project(fields: Mapping[str, object], columns: Mapping[str, str]) -> SealedRow:
+    portable = {}
+    for name, column in columns.items():
+        value = fields[column]
+        # JSON booleans and floating-point numbers are never integer versions.
+        if name == "version" and type(value) is int:
+            value = str(value)
+        if not isinstance(value, str):
+            raise ValueError(f"expected text for {name}")
+        portable[name] = value
+    return SealedRow.from_fields(portable)
+
+
+def _mapped_fields(row: SealedRow, field_map: Mapping[str, str]) -> dict[str, str]:
+    return {field_map[name]: value for name, value in row.to_fields().items()}
+
+
+def export_json(
+    rows: Iterable[SealedRow], *, field_map: Mapping[str, str] = _PORTABLE_MAP
+) -> bytes:
+    _validate_map(field_map)
+    records = [{"fields": _mapped_fields(row, field_map)} for row in _index(rows).values()]
     return json.dumps({"records": records}, ensure_ascii=False).encode("utf-8")
 
 
@@ -161,32 +242,30 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def import_json(data: bytes) -> list[SealedRow]:
+def import_json(data: bytes, *, field_map: Mapping[str, str] | None = None) -> list[SealedRow]:
+    """Project Grist records, ignoring unrelated metadata at every level."""
     obj = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
-    if (
-        not isinstance(obj, dict)
-        or set(obj) != {"records"}
-        or not isinstance(obj["records"], list)
-    ):
+    if not isinstance(obj, dict) or not isinstance(obj.get("records"), list):
         raise ValueError("expected a Grist records object")
+    if not obj["records"] and field_map is not None:
+        _validate_map(field_map)
     rows = []
     for record in obj["records"]:
-        if (
-            not isinstance(record, dict)
-            or set(record) - {"id", "fields"}
-            or not isinstance(record.get("fields"), dict)
-        ):
+        if not isinstance(record, dict) or not isinstance(record.get("fields"), dict):
             raise ValueError("expected a Grist record with fields")
-        rows.append(SealedRow.from_fields(record["fields"]))
+        rows.append(project_grist_fields(record["fields"], field_map=field_map))
     return list(_index(rows).values())
 
 
-def export_csv(rows: Iterable[SealedRow]) -> bytes:
+def export_csv(
+    rows: Iterable[SealedRow], *, field_map: Mapping[str, str] = _PORTABLE_MAP
+) -> bytes:
+    _validate_map(field_map)
     stream = io.StringIO(newline="")
-    writer = csv.DictWriter(stream, fieldnames=COLUMNS)
+    writer = csv.DictWriter(stream, fieldnames=[field_map[name] for name in COLUMNS])
     writer.writeheader()
     for row in _index(rows).values():
-        fields = row.to_fields()
+        fields = _mapped_fields(row, field_map)
         # The stdlib writer has no size limit, but its reader does.
         if any(len(value) > csv.field_size_limit() for value in fields.values()):
             raise ValueError("CSV field too large for this reader, use JSON")
@@ -194,15 +273,18 @@ def export_csv(rows: Iterable[SealedRow]) -> bytes:
     return stream.getvalue().encode("utf-8")
 
 
-def import_csv(data: bytes) -> list[SealedRow]:
+def import_csv(data: bytes, *, field_map: Mapping[str, str] | None = None) -> list[SealedRow]:
+    if field_map is not None:
+        _validate_map(field_map)
     # Accept an optional file BOM. Preserve embedded CR, LF and CRLF verbatim.
     reader = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
     try:
         columns = next(reader, [])
-        if len(columns) != len(COLUMNS) or set(columns) != set(COLUMNS):
-            raise ValueError("expected the Sealed_Objects CSV header")
+        if len(columns) != len(set(columns)):
+            raise ValueError("duplicate CSV column")
+        resolved = _resolve_columns(columns, field_map)
         rows = (
-            SealedRow.from_fields(dict(zip(columns, values, strict=True)))
+            _project(dict(zip(columns, values, strict=True)), resolved)
             for values in reader
         )
         return list(_index(rows).values())

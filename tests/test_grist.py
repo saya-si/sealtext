@@ -9,6 +9,7 @@ from dataclasses import replace
 from itertools import product
 
 from sealtext.grist import (
+    GRIST_FIELD_MAP,
     SealedRow,
     check_witness,
     export_csv,
@@ -16,6 +17,7 @@ from sealtext.grist import (
     import_csv,
     import_json,
     plan_upserts,
+    project_grist_fields,
 )
 
 # Deliberately fake armor. The decomposed accent and trailing spaces are significant.
@@ -79,6 +81,127 @@ class GristRoundTripTests(unittest.TestCase):
         self.assertEqual(import_csv(stream.getvalue().encode("utf-8-sig")), [row])
 
 
+class GristCarrierTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.data = DUMMY + b"\r\n"
+        self.fields = {
+            "Object_ID": "urn:example:carrier",
+            "Version": 2,
+            "Ciphertext": self.data.decode(),
+            "Ciphertext_SHA256": "sha256:" + hashlib.sha256(self.data).hexdigest(),
+            "Supersedes_SHA256": "sha256:" + hashlib.sha256(DUMMY).hexdigest(),
+            "Status": "test",
+            "Alias": "demo",
+            "Is_Test": True,
+            "Notes": "ignored, even\nacross lines",
+            "Carrier_Verified": True,
+        }
+
+    def _json(self, **changes: object) -> bytes:
+        record = {"id": 42, "fields": self.fields | changes, "metadata": {"source": "dummy"}}
+        return json.dumps({"records": [record], "total": 1}).encode()
+
+    def test_api_records_export_only_the_portable_projection(self) -> None:
+        for version, status in ((2, "test"), ("2", "compromised")):
+            with self.subTest(version=version, status=status):
+                [row] = import_json(self._json(Version=version, Status=status))
+                expected = SealedRow.from_bytes(
+                    "urn:example:carrier",
+                    2,
+                    self.data,
+                    supersedes=self.fields["Supersedes_SHA256"],
+                    status=status,
+                )
+                self.assertEqual(row, expected)
+                self.assertEqual(row.ciphertext_bytes(), self.data)
+                self.assertEqual(
+                    json.loads(export_json([row])),
+                    {"records": [{"fields": expected.to_fields()}]},
+                )
+
+    def test_csv_accepts_extra_columns_but_rejects_duplicate_core_headers(self) -> None:
+        stream = io.StringIO(newline="")
+        writer = csv.DictWriter(stream, fieldnames=list(self.fields))
+        writer.writeheader()
+        writer.writerow(self.fields)
+        data = stream.getvalue().encode()
+        self.assertEqual(import_csv(data), import_json(self._json()))
+        for alias in (b"Status", b"status"):
+            with self.subTest(alias=alias), self.assertRaises(ValueError):
+                import_csv(data.replace(b"Alias", alias))
+
+    def test_rejects_invalid_api_versions(self) -> None:
+        for value in (True, 2.0, 0, -1, "0", "02", "+2", "2 ", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                import_json(self._json(Version=value))
+
+    def test_integer_and_decimal_text_represent_the_same_upsert_key(self) -> None:
+        numeric = import_json(self._json())
+        text = import_json(self._json(Version="2", Alias="other", Carrier_Verified=False))
+        self.assertEqual(plan_upserts(numeric, text), {numeric[0].key: "noop"})
+        changed = import_json(self._json(Status="compromised"))
+        self.assertEqual(plan_upserts(text, changed), {numeric[0].key: "update_status"})
+
+    def test_direct_projection_requires_exactly_one_source_per_field(self) -> None:
+        [expected] = import_json(self._json())
+        for name, column in GRIST_FIELD_MAP.items():
+            with self.subTest(field=name):
+                fields = dict(self.fields)
+                value = fields.pop(column)
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    project_grist_fields(fields)
+                fields[name] = value
+                self.assertEqual(project_grist_fields(fields), expected)
+                fields[column] = value
+                with self.assertRaisesRegex(ValueError, "ambiguous"):
+                    project_grist_fields(fields)
+
+    def test_custom_map_round_trips_only_selected_fields(self) -> None:
+        field_map = {**GRIST_FIELD_MAP, "object_id": "Ref", "version": "Revision"}
+        expected = import_json(self._json())
+        self.fields["Ref"] = self.fields.pop("Object_ID")
+        self.fields["Revision"] = self.fields.pop("Version")
+        self.assertEqual(project_grist_fields(self.fields, field_map=field_map), expected[0])
+        self.assertEqual(import_json(self._json(), field_map=field_map), expected)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            import_json(self._json(Version=2), field_map=field_map)
+        for export, load in ((export_json, import_json), (export_csv, import_csv)):
+            with self.subTest(format=export.__name__):
+                data = export(expected, field_map=field_map)
+                self.assertIn(b"Revision", data)
+                self.assertNotIn(b"Alias", data)
+                self.assertEqual(load(data, field_map=field_map), expected)
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    load(data)
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    load(export(expected), field_map=field_map)
+
+    def test_incomplete_or_ambiguous_mappings_are_rejected(self) -> None:
+        for invalid in (
+            {"version": "Revision"},
+            {**GRIST_FIELD_MAP, "unknown": "Notes"},
+            {**GRIST_FIELD_MAP, "version": " "},
+            {**GRIST_FIELD_MAP, "object_id": "Ref", "version": "Ref"},
+            {**GRIST_FIELD_MAP, "object_id": "version"},
+        ):
+            with self.subTest(field_map=invalid):
+                with self.assertRaises(ValueError):
+                    import_json(self._json(), field_map=invalid)
+                with self.assertRaises(ValueError):
+                    export_csv([], field_map=invalid)
+
+    def test_carrier_metadata_cannot_override_integrity_checks(self) -> None:
+        with self.assertRaisesRegex(ValueError, "ciphertext_sha256"):
+            import_json(self._json(Ciphertext=DUMMY.decode()))
+        with self.assertRaises(ValueError):
+            import_json(self._json(version="2"))
+        with self.assertRaises(ValueError):
+            import_json(self._json().replace(b'"Version":', b'"Version":2,"Version":'))
+        del self.fields["Supersedes_SHA256"]
+        with self.assertRaises(ValueError):
+            import_json(self._json())
+
+
 class GristValidationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.row = SealedRow.from_bytes("urn:example:one", 1, DUMMY)
@@ -108,7 +231,7 @@ class GristValidationTests(unittest.TestCase):
             {"version": "01"},
             {"version": "+1"},
             {"version": 1},
-            {"status": "trusted"},
+            {"status": "two words"},
             {"supersedes": "sha256:abc"},
             {"ciphertext": None},
             {"ciphertext": "DUMMY"},
@@ -120,6 +243,15 @@ class GristValidationTests(unittest.TestCase):
             replace(self.row, version=True)
         with self.assertRaises(ValueError):
             SealedRow.from_bytes(self.row.object_id, 1, DUMMY.replace(b"DUMMY", b"\xff"))
+
+    def test_status_is_a_bounded_advisory_token(self) -> None:
+        for status in ("test", "compromised", "pending_review-2", "a" * 64):
+            with self.subTest(status=status):
+                row = replace(self.row, status=status)
+                self.assertEqual(import_csv(export_csv([row])), [row])
+        for status in ("", "Active", "0", "test\n", "á", "a" * 65):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                replace(self.row, status=status)
 
     def test_rejects_ambiguous_or_incomplete_exports(self) -> None:
         data = export_csv([self.row])
