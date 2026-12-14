@@ -1,0 +1,44 @@
+{
+  "v1-basic.payload": {
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "created-at": "1800000000",
+      "issuer-fingerprint": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "kind": "note",
+      "object-id": "urn:uuid:00000000-0000-4000-8000-000000000001",
+      "recipient-fingerprints": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "target": "project:sealtext-vector",
+      "version": "1"
+    },
+    "body": "hello, sealtext\n"
+  },
+  "v1-empty.payload": {
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "created-at": "0",
+      "issuer-fingerprint": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "kind": "text",
+      "object-id": "urn:example:empty",
+      "recipient-fingerprints": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "target": "unspecified",
+      "version": "1"
+    },
+    "body": ""
+  },
+  "v1-extensions.payload": {
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "created-at": "1800000001",
+      "issuer-fingerprint": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+      "kind": "note/v2.with_a-hyphen",
+      "object-id": "urn:uuid:00000000-0000-4000-8000-000000000001",
+      "recipient-fingerprints": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+      "supersedes": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "target": "project:東京",
+      "version": "2",
+      "x-2": " leading space: preserved",
+      "x-label": "café"
+    },
+    "body": "cafe\u0301\r\n\n世界 🌐"
+  }
+}

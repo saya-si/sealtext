@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Specified the Sealtext 1 packet profile, canonical fields, extensions and version handling.
+- Enforced primary fingerprints when sealing and reported visible recipient discrepancies on inspection and release.
+- Tightened verification before release. Earlier experimental objects using compressed data, text signatures or other unsupported envelopes may now be rejected.
+- Added canonical payload vectors and a two-way interoperability test with OpenPGP.js.
+
 ## 0.1.0a0 — 2026-12-14
 
 - Initial public pre-alpha repository.

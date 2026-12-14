@@ -34,7 +34,7 @@ def _add_expectations(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--expect-object-id", help="require an exact signed object-id")
     parser.add_argument(
         "--expect-issuer",
-        help="require the verified issuer to match this full OpenPGP fingerprint",
+        help="require this verified OpenPGP primary-key fingerprint",
     )
 
 
@@ -64,10 +64,10 @@ def _parser() -> argparse.ArgumentParser:
         "--recipient",
         action="append",
         required=True,
-        help="full OpenPGP recipient fingerprint; repeat for multiple recipients",
+        help="full recipient primary-key fingerprint; repeat for multiple recipients",
     )
     seal.add_argument(
-        "-s", "--signer", required=True, help="full OpenPGP issuer fingerprint"
+        "-s", "--signer", required=True, help="full issuer primary-key fingerprint"
     )
     seal.add_argument("--kind", default="text", help="signed semantic kind token")
     seal.add_argument(
@@ -76,7 +76,7 @@ def _parser() -> argparse.ArgumentParser:
         help="signed use/storage context; adapters can enforce this before release",
     )
     seal.add_argument("--object-id", help="stable absolute URI; defaults to a UUID URN")
-    seal.add_argument("--object-version", type=int, default=1, help="positive object version")
+    seal.add_argument("--object-version", default="1", help="positive decimal object version")
     seal.add_argument(
         "--supersedes", help="sha256:<digest> of the object this one supersedes"
     )
@@ -187,6 +187,16 @@ def _run_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _warn_recipients(comparison: dict[str, object]) -> None:
+    status = comparison["status"]
+    if status != "consistent":
+        print(
+            f"sealtext: warning: visible recipient comparison is {status}. "
+            "Use inspect for details. Recipient exclusivity cannot be verified.",
+            file=sys.stderr,
+        )
+
+
 def _run_open(args: argparse.Namespace) -> int:
     if not args.stdout:
         raise PolicyError("open requires --stdout to make plaintext release explicit")
@@ -197,6 +207,7 @@ def _run_open(args: argparse.Namespace) -> int:
 
     with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
         check_expectations(verified.parsed, **_expectations(args))
+        _warn_recipients(verified.recipient_comparison)
         copy_body(verified.fd, verified.parsed, sys.stdout.buffer)
     return 0
 
@@ -210,6 +221,7 @@ def _run_use(args: argparse.Namespace) -> int:
 
     with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
         check_expectations(verified.parsed, **_expectations(args))
+        _warn_recipients(verified.recipient_comparison)
         with open_body(verified.fd, verified.parsed) as plaintext:
             try:
                 result = subprocess.run(command, stdin=plaintext, check=False)

@@ -9,3 +9,4 @@ venv/
 .coverage
 .pytest_cache/
 *.seal
+node_modules/
