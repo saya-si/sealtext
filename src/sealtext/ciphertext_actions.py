@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import sys
 from dataclasses import dataclass
@@ -44,11 +45,13 @@ from PySide6.QtWidgets import (
 
 from .core import PlatformError
 from .runtime import disable_core_dumps
+from .signal_relay import ShutdownSignalRelay
 
 MAX_CIPHERTEXT = 128 * 1024
 MAX_PLAINTEXT = 64 * 1024
 REVEAL_MS = 10_000
 COPY_MS = 15_000
+_CLIPBOARD_LEASE_MIME = "application/x-sealtext-clipboard-lease"
 BEGIN = b"-----BEGIN PGP MESSAGE-----"
 END = b"-----END PGP MESSAGE-----"
 
@@ -373,6 +376,12 @@ class RecipientPalette(QDialog):
         self.children_: list[QWidget] = []
         self.jobs_: set[ProcessJob] = set()
         self._closing = False
+        self._clipboard_data: QMimeData | None = None
+        self._clipboard_token: bytes | None = None
+        self._clipboard_clear_timer = QTimer(self)
+        self._clipboard_clear_timer.setSingleShot(True)
+        self._clipboard_clear_timer.setInterval(COPY_MS)
+        self._clipboard_clear_timer.timeout.connect(self._clear_owned_clipboard)
         self.setWindowTitle("Sealtext recognized")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         if not activate:
@@ -506,7 +515,24 @@ class RecipientPalette(QDialog):
         job.completed.connect(completed)
         job.start()
 
+    def _clear_owned_clipboard(self) -> None:
+        self._clipboard_data = None
+        token, self._clipboard_token = self._clipboard_token, None
+        self._clipboard_clear_timer.stop()
+        if token is None:
+            return
+        clipboard = QApplication.clipboard()
+        current = clipboard.mimeData()
+        if (
+            current is not None
+            and bytes(current.data(_CLIPBOARD_LEASE_MIME)) == token
+        ):
+            clipboard.clear()
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        # Dismissal is an explicit end to this plaintext lease. Clear only the
+        # payload still owned by this process; never erase a later user copy.
+        self._clear_owned_clipboard()
         if self.jobs_:
             event.ignore()
             if not self._closing:
@@ -630,18 +656,18 @@ class RecipientPalette(QDialog):
         if plaintext is None:
             self._failure("Could not decrypt and verify this object.")
             return
+        self._clear_owned_clipboard()
         clipboard = QApplication.clipboard()
         data = QMimeData()
+        token = secrets.token_bytes(16)
         data.setData("x-kde-passwordManagerHint", QByteArray(b"secret"))
+        data.setData(_CLIPBOARD_LEASE_MIME, QByteArray(token))
         data.setText(plaintext)
         del plaintext
         clipboard.setMimeData(data)
-
-        def clear_ours() -> None:
-            if clipboard.ownsClipboard() and clipboard.mimeData() is data:
-                clipboard.clear()
-
-        QTimer.singleShot(COPY_MS, clear_ours)
+        self._clipboard_data = data
+        self._clipboard_token = token
+        self._clipboard_clear_timer.start()
 
     def _failure(self, text: str) -> None:
         QMessageBox.information(self, "Sealtext", text)
@@ -656,6 +682,7 @@ class OneShotRecognizer(QObject):
         self.candidate = candidate
         self.job: ProcessJob | None = None
         self.palette: RecipientPalette | None = None
+        self._shutdown_requested = False
 
     def start(self) -> None:
         job = ProcessJob(
@@ -671,9 +698,21 @@ class OneShotRecognizer(QObject):
         job.completed.connect(self._recognized)
         job.start()
 
+    def shutdown(self) -> None:
+        if self._shutdown_requested:
+            return
+        self._shutdown_requested = True
+        if self.job is not None:
+            self.job.cancel()
+            return
+        if self.palette is not None:
+            self.palette.close()
+            return
+        QApplication.quit()
+
     def _recognized(self, output: bytes | None) -> None:
         self.job = None
-        if output is None:
+        if self._shutdown_requested or output is None:
             QApplication.quit()
             return
         metadata = parse_recognition_metadata(output)
@@ -688,11 +727,15 @@ class OneShotRecognizer(QObject):
             activate=True,
         )
         self.palette = palette
-        palette.destroyed.connect(lambda _object=None: QApplication.quit())
+        palette.destroyed.connect(self._palette_destroyed)
         palette.move(QCursor.pos() + QPoint(18, 18))
         palette.show()
         palette.raise_()
         palette.activateWindow()
+
+    def _palette_destroyed(self, _object: object | None = None) -> None:
+        self.palette = None
+        QApplication.quit()
 
 
 def _stdin_ciphertext() -> bytes | None:
@@ -755,7 +798,8 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
     one_shot = OneShotRecognizer(settings, candidate)
     QTimer.singleShot(0, one_shot.start)
-    return app.exec()
+    with ShutdownSignalRelay(one_shot.shutdown, parent=one_shot):
+        return app.exec()
 
 
 if __name__ == "__main__":

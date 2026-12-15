@@ -71,10 +71,14 @@ releasing plaintext. Explicit actions then provide:
   a fresh private composer through an owned pipe; recipients are chosen again
   and the portable result is ciphertext clipboard delivery;
 - **Copy plaintext…** — an explicitly degraded operation with a warning and a
-  bounded best-effort clear.
+  bounded 15-second clear. Dismissing or terminating the palette clears an
+  owned plaintext lease immediately; a later unrelated user copy is never
+  erased.
 
 The action process never monitors clipboard changes. Copying plaintext is an
-action selected from this palette, not a side effect of Ctrl+C.
+action selected from this palette, not a side effect of Ctrl+C. SIGTERM is
+relayed into the Qt event loop so recognizer, decryptor and edit-composer process
+groups are cancelled and drained before the surface exits.
 
 ## What “in place” requires
 

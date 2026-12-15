@@ -50,9 +50,14 @@ def _default_atspi_address() -> str | None:
     return None
 
 
-def one_selection(values: list[str]) -> str | None:
+def one_selection(
+    values: list[str], *, traversal_complete: bool = True
+) -> str | None:
     # Authority is a selected range, not merely its byte value. Two focused
-    # ranges containing identical text remain ambiguous and must fail closed.
+    # ranges containing identical text remain ambiguous. A truncated tree is
+    # also ambiguous because another selected range may remain unvisited.
+    if not traversal_complete:
+        return None
     return values[0] if len(values) == 1 else None
 
 
@@ -123,7 +128,7 @@ def focused_selection(*, maximum_nodes: int = 4096) -> str | None:
         except Exception:
             continue
 
-    return one_selection(selections)
+    return one_selection(selections, traversal_complete=not stack)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:

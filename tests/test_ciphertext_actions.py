@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,6 +36,10 @@ class CiphertextActionTests(unittest.TestCase):
             b"=AAAA\n"
             b"-----END PGP MESSAGE-----\n"
         )
+
+    def setUp(self) -> None:
+        self.app.clipboard().clear()
+        self.addCleanup(self.app.clipboard().clear)
 
     @staticmethod
     def process_running(pid: int) -> bool:
@@ -248,6 +252,26 @@ class CiphertextActionTests(unittest.TestCase):
         one.palette.close()
         self.app.processEvents()
 
+    def test_shutdown_cancels_recognition_before_quitting(self) -> None:
+        pending = Mock()
+        one = recognizer.OneShotRecognizer(self.settings, self.armor)
+        one.job = pending
+        with patch.object(QApplication, "quit") as quit_:
+            one.shutdown()
+            pending.cancel.assert_called_once_with()
+            quit_.assert_not_called()
+            one._recognized(None)
+            quit_.assert_called_once_with()
+
+    def test_shutdown_closes_palette_through_its_drain_path(self) -> None:
+        one = recognizer.OneShotRecognizer(self.settings, self.armor)
+        palette = Mock()
+        one.palette = palette
+        with patch.object(QApplication, "quit") as quit_:
+            one.shutdown()
+        palette.close.assert_called_once_with()
+        quit_.assert_not_called()
+
     def test_one_shot_refuses_metadata_for_another_ciphertext(self) -> None:
         metadata = json.dumps(
             {
@@ -310,6 +334,22 @@ class CiphertextActionTests(unittest.TestCase):
                 self.process_running(descendant),
                 "palette was destroyed before its action group drained",
             )
+
+    def test_dismiss_clears_our_plaintext_clipboard_immediately(self) -> None:
+        palette = self._palette(match=True)
+        palette._copied(b"temporary secret")
+        self.assertEqual(self.app.clipboard().text(), "temporary secret")
+        palette.close()
+        self.app.processEvents()
+        self.assertEqual(self.app.clipboard().text(), "")
+
+    def test_dismiss_never_clears_a_later_unrelated_copy(self) -> None:
+        palette = self._palette(match=True)
+        palette._copied(b"temporary secret")
+        self.app.clipboard().setText("later unrelated copy")
+        palette.close()
+        self.app.processEvents()
+        self.assertEqual(self.app.clipboard().text(), "later unrelated copy")
 
     def test_private_composer_runs_through_owned_worker_without_plaintext_argv(self) -> None:
         job = recognizer.ProcessJob(

@@ -27,6 +27,9 @@ class SelectionWitnessTests(unittest.TestCase):
         self.assertEqual(one_selection(["one"]), "one")
         self.assertIsNone(one_selection([]))
         self.assertIsNone(one_selection(["same", "same"]))
+        self.assertIsNone(
+            one_selection(["apparently unique"], traversal_complete=False)
+        )
 
     def test_empty_oversized_and_nul_selection_are_refused(self) -> None:
         self.assertIsNone(choose_witness_bytes("", b"stale"))
