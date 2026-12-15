@@ -121,20 +121,28 @@ sealtext use \
 
 ## Private composer
 
-The optional [Qt 6 composer](docs/composer.md) opens a separate private
-window. Choose recipients and a signer by full primary fingerprint from
-the configured `GNUPGHOME`. Wait for the message field to have focus before
-typing. Only the resulting encrypted message goes to stdout.
+The optional [Qt 6 shield](docs/composer.md) is IME-independent and two-stage.
+It first opens as an almost bare, frameless private note strip that expands
+with multiline input. Ctrl+Enter then hides the editor and presents recipient,
+signing, kind and target controls. Choose keys by full primary fingerprint
+from the configured `GNUPGHOME`; **Edit draft** can return without loss. The
+target application receives none of the draft—only the resulting encrypted
+message goes to stdout.
 
 ```sh
 python3 -m pip install '.[composer]'
 sealtext-compose --stdout > note.seal
 ```
 
-Use `sealtext-compose --copy` for explicit ciphertext clipboard delivery.
-The [stdin/stdout contract](docs/composer.md#contract-for-a-future-fcitx-adapter)
-describes how a future adapter can insert ciphertext. The standalone composer
-does not install an input method or a global shortcut.
+Enter inserts a line break. In the capture stage Ctrl+Enter advances to
+recipient choice; in the addressing stage it seals. Escape cancels. Use `sealtext-compose --copy` for explicit ciphertext-only
+clipboard delivery. An invocation adapter may supply an advisory caret
+rectangle with `--anchor X,Y,W,H`. On ordinary native Wayland, the compositor
+may ignore top-level positioning, so precise anchoring and ciphertext return
+are separate adapter responsibilities. The
+[stdin/stdout contract](docs/composer.md#contract-for-invocation-and-return-adapters)
+keeps Fcitx optional; issue #14 tracks an IME-independent global-shortcut and
+return mediator.
 
 ## Offline Grist exports
 
