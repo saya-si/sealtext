@@ -62,7 +62,7 @@ class SelectionDispatcherTests(unittest.TestCase):
             " seals=fcntl.fcntl(0,fcntl.F_GET_SEALS)\n"
             "except OSError:\n"
             " seals=0\n"
-            f"value={{'target':{label!r},'args':sys.argv[1:],'stdin_hex':data.hex(),'stdin_seals':seals}}\n"
+            f"value={{'target':{label!r},'args':sys.argv[1:],'stdin_hex':data.hex(),'stdin_seals':seals,'gnupg':os.environ.get('GNUPGHOME')}}\n"
             "pathlib.Path(os.environ['DISPATCH_RECORD']).write_text(json.dumps(value))\n"
         )
         path.chmod(0o700)
@@ -75,6 +75,7 @@ class SelectionDispatcherTests(unittest.TestCase):
             PYTHONPATH=str(ROOT / "src"),
             SELECTION_FILE=str(selection_file),
             DISPATCH_RECORD=str(self.record),
+            GNUPGHOME=str(self.root / "ambient-gnupg"),
         )
         command = [
             sys.executable,
@@ -116,6 +117,16 @@ class SelectionDispatcherTests(unittest.TestCase):
             ["--copy", "--focus-loss", "mask", "--anchor=-1920,22,3,24"],
         )
 
+    def test_configured_gpg_home_overrides_ambient_for_composer(self) -> None:
+        configured = self.root / "configured-gnupg"
+        result = self.run_dispatch(
+            b"",
+            "--gpg-home",
+            str(configured),
+        )
+        self.assertEqual(result["target"], "composer")
+        self.assertEqual(result["gnupg"], str(configured))
+
     def test_normal_text_prefills_private_composer_exactly(self) -> None:
         selection = "selected\ntext 🌐\n".encode()
         result = self.run_dispatch(selection)
@@ -156,6 +167,17 @@ class SelectionDispatcherTests(unittest.TestCase):
             | fcntl.F_SEAL_WRITE
         )
         self.assertEqual(result["stdin_seals"] & required, required)
+
+    def test_configured_gpg_home_reaches_ciphertext_actions(self) -> None:
+        configured = self.root / "configured-gnupg"
+        result = self.run_dispatch(
+            armored_envelope(),
+            "--gpg-home",
+            str(configured),
+        )
+        self.assertEqual(result["target"], "actions")
+        self.assertEqual(result["gnupg"], str(configured))
+        self.assertEqual(result["args"][-2:], ["--gpg-home", str(configured)])
 
     def test_malformed_armor_is_ordinary_draft_text(self) -> None:
         selection = b"-----BEGIN PGP MESSAGE-----\nnot an envelope\n"

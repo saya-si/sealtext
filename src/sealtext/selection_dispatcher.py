@@ -202,10 +202,19 @@ def _stdin_from_bytes(data: bytes) -> None:
             os.close(fd)
 
 
-def _exec(program: str, arguments: list[str], data: bytes) -> NoReturn:
+def _exec(
+    program: str,
+    arguments: list[str],
+    data: bytes,
+    *,
+    environment: dict[str, str] | None = None,
+) -> NoReturn:
     _stdin_from_bytes(data)
-    environment = os.environ.copy()
-    os.execve(program, [program, *arguments], environment)
+    os.execve(
+        program,
+        [program, *arguments],
+        os.environ.copy() if environment is None else environment,
+    )
     raise AssertionError("unreachable")
 
 
@@ -259,6 +268,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         else b""
     )
     kind = _selection_kind(data)
+    surface_environment = os.environ.copy()
+    if args.gpg_home:
+        surface_environment["GNUPGHOME"] = args.gpg_home
     try:
         if kind == "ciphertext":
             action_args = [
@@ -271,7 +283,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ]
             if args.gpg_home:
                 action_args.extend(("--gpg-home", args.gpg_home))
-            _exec(args.actions, action_args, data)
+            _exec(
+                args.actions,
+                action_args,
+                data,
+                environment=surface_environment,
+            )
 
         composer_args = ["--focus-loss", args.focus_loss]
         composer_args.insert(0, "--copy" if args.copy else "--stdout")
@@ -279,7 +296,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             composer_args.append(f"--anchor={args.anchor}")
         if kind == "draft":
             composer_args.append("--draft-stdin")
-        _exec(args.composer, composer_args, data if kind == "draft" else b"")
+        _exec(
+            args.composer,
+            composer_args,
+            data if kind == "draft" else b"",
+            environment=surface_environment,
+        )
     except (OSError, PlatformError):
         print("sealtext-dispatch: private surface unavailable", file=sys.stderr)
         return 3
