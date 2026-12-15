@@ -204,6 +204,7 @@ class ComposerSupervisorTests(unittest.IsolatedAsyncioTestCase):
         )
         broker = self.root / "return.sock"
         session = FakeReturnSession()
+        session.anchor = Anchor(-1920, 22, 3, 24)
         supervisor = ComposerSupervisor(
             MediatorSettings(
                 str(composer), str(self.home), "CTRL+E", "", None,
@@ -224,7 +225,7 @@ class ComposerSupervisorTests(unittest.IsolatedAsyncioTestCase):
         begin.assert_awaited_once_with(str(broker))
         self.assertEqual(
             json.loads(marker.read_text()),
-            ["--stdout", "--anchor", "11,22,3,24", "--focus-loss", "mask"],
+            ["--stdout", "--anchor=-1920,22,3,24", "--focus-loss", "mask"],
         )
         self.assertEqual(session.commits, [armor])
         self.assertEqual(session.closed, [False])
