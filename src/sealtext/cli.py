@@ -214,7 +214,7 @@ def _run_recognize(args: argparse.Namespace) -> int:
     if len(data) > MAX_ARMORED_OBJECT:
         raise FormatError("armored object exceeds the recognition limit")
     certificates = () if args.without_local_keys else list_certificates(
-        gpg_bin=args.gpg, homedir=args.homedir, secret=True
+        gpg_bin=args.gpg, homedir=args.homedir
     )
     metadata = recognize_envelope(data, certificates).metadata()
     if args.compact:
