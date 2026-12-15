@@ -114,6 +114,8 @@ def focused_selection(*, maximum_nodes: int = 4096) -> str | None:
                 pass
         try:
             count = max(0, obj.childCount)
+            if count > maximum_nodes:
+                return None
             for index in range(count - 1, -1, -1):
                 child = obj.getChildAtIndex(index)
                 if child is not None:

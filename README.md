@@ -30,7 +30,7 @@ The storage layer remains responsible for availability and synchronization. It n
 
 The command-line core establishes the cryptographic semantics. Desktop adapters can expose them as ordinary computer-use operations:
 
-- **type-ciphertext** — seal selected plaintext and replace it with portable ciphertext;
+- **type-ciphertext** — import selected plaintext into a private shield and produce portable ciphertext; exact source replacement additionally requires a retained target backend;
 - **read-ciphertext** — verify selected ciphertext and reveal it transiently;
 - **copy-ciphertext-as-plaintext** — explicit degraded mode for applications that cannot accept direct insertion;
 - **use-ciphertext** — pass verified plaintext directly to a local sink, input field, process, or constrained broker;
