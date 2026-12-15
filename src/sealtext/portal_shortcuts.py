@@ -36,6 +36,11 @@ REGISTRY_INTERFACE = "org.freedesktop.host.portal.Registry"
 _PORTAL_START_SUCCESS = frozenset({1, 2})
 _ABORT_TIMEOUT_SECONDS = 1.0
 _CLOSE_TIMEOUT_SECONDS = 1.0
+_OWNER_MATCH = (
+    "type='signal',sender='org.freedesktop.DBus',"
+    "interface='org.freedesktop.DBus',member='NameOwnerChanged',"
+    "arg0='org.freedesktop.portal.Desktop'"
+)
 
 _OBJECT_ELEMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _SHORTCUT_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
@@ -278,6 +283,7 @@ class GlobalShortcutsPortal:
         self.shortcut_ids: frozenset[str] = frozenset()
         self.closed = asyncio.Event()
         self._closed = False
+        self._owner_match_installed = False
         self._callback_tasks: set[asyncio.Task[Any]] = set()
         self.bus.add_message_handler(self._handle_signal)
 
@@ -304,6 +310,10 @@ class GlobalShortcutsPortal:
                 if owner_after != owner_before:
                     raise PortalError("desktop portal restarted during host registration")
             portal = cls(bus, callback, owner_before)
+            await portal._watch_portal_owner()
+            owner_after_watch = await cls._read_portal_owner(bus)
+            if owner_after_watch != owner_before or portal.closed.is_set():
+                raise PortalError("desktop portal changed while lifecycle watch was installed")
             portal.version = await portal._read_version()
             if portal.version < 1:
                 raise PortalError("desktop portal does not provide GlobalShortcuts")
@@ -380,6 +390,44 @@ class GlobalShortcutsPortal:
         _message_error(reply, "host application registration")
         if reply.body:
             raise PortalError("portal returned an invalid registration reply")
+
+    async def _watch_portal_owner(self) -> None:
+        reply = await self.bus.call(
+            Message(
+                destination=DBUS_DESTINATION,
+                path=DBUS_PATH,
+                interface=DBUS_INTERFACE,
+                member="AddMatch",
+                signature="s",
+                body=[_OWNER_MATCH],
+            )
+        )
+        _message_error(reply, "desktop portal lifecycle watch")
+        if reply.body:
+            raise PortalError("session bus returned an invalid lifecycle-watch reply")
+        self._owner_match_installed = True
+
+    async def _unwatch_portal_owner(self) -> None:
+        if not self._owner_match_installed:
+            return
+        self._owner_match_installed = False
+        task = asyncio.create_task(
+            self.bus.call(
+                Message(
+                    destination=DBUS_DESTINATION,
+                    path=DBUS_PATH,
+                    interface=DBUS_INTERFACE,
+                    member="RemoveMatch",
+                    signature="s",
+                    body=[_OWNER_MATCH],
+                )
+            )
+        )
+        try:
+            await asyncio.wait_for(task, _CLOSE_TIMEOUT_SECONDS)
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _read_version(self) -> int:
         reply = await self.bus.call(
@@ -507,6 +555,22 @@ class GlobalShortcutsPortal:
 
     def _handle_signal(self, message: Any) -> bool:
         if (
+            message.message_type == MessageType.SIGNAL
+            and message.sender == DBUS_DESTINATION
+            and message.path == DBUS_PATH
+            and message.interface == DBUS_INTERFACE
+            and message.member == "NameOwnerChanged"
+            and len(message.body) == 3
+        ):
+            name, old_owner, new_owner = message.body
+            if (
+                name == PORTAL_DESTINATION
+                and old_owner == self.portal_owner
+                and new_owner != old_owner
+            ):
+                self.closed.set()
+            return False
+        if (
             message.message_type != MessageType.SIGNAL
             or message.sender != self.portal_owner
         ):
@@ -587,6 +651,7 @@ class GlobalShortcutsPortal:
         if self._callback_tasks:
             await asyncio.gather(*self._callback_tasks, return_exceptions=True)
         self._callback_tasks.clear()
+        await self._unwatch_portal_owner()
         self.router.close()
         self.bus.remove_message_handler(self._handle_signal)
         try:

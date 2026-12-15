@@ -11,6 +11,7 @@ except ImportError:  # pragma: no cover - optional dependency
 
 from sealtext.core import PolicyError
 from sealtext.portal_shortcuts import (
+    DBUS_DESTINATION,
     DBUS_INTERFACE,
     DBUS_PATH,
     GLOBAL_SHORTCUTS_INTERFACE,
@@ -102,6 +103,7 @@ class FakeBus:
         self.registered_app_id = None
         self.portal_started = False
         self.hang_request_close = False
+        self.match_rules: set[str] = set()
 
     def add_message_handler(self, handler):
         self.handlers.append(handler)
@@ -122,6 +124,17 @@ class FakeBus:
         ):
             self.portal_started = True
             return method_return(message, signature="u", body=[1])
+        if (
+            message.interface == DBUS_INTERFACE
+            and message.path == DBUS_PATH
+            and message.member in {"AddMatch", "RemoveMatch"}
+        ):
+            rule = message.body[0]
+            if message.member == "AddMatch":
+                self.match_rules.add(rule)
+            else:
+                self.match_rules.discard(rule)
+            return method_return(message)
         if (
             message.interface == DBUS_INTERFACE
             and message.path == DBUS_PATH
@@ -332,11 +345,13 @@ class GlobalShortcutsTests(unittest.IsolatedAsyncioTestCase):
             )
         calls = [(call.interface, call.member) for call in bus.calls]
         self.assertEqual(
-            calls[:5],
+            calls[:7],
             [
                 (DBUS_INTERFACE, "StartServiceByName"),
                 (DBUS_INTERFACE, "GetNameOwner"),
                 (REGISTRY_INTERFACE, "Register"),
+                (DBUS_INTERFACE, "GetNameOwner"),
+                (DBUS_INTERFACE, "AddMatch"),
                 (DBUS_INTERFACE, "GetNameOwner"),
                 (PROPERTIES_INTERFACE, "Get"),
             ],
@@ -431,6 +446,24 @@ class GlobalShortcutsTests(unittest.IsolatedAsyncioTestCase):
         await portal.close()
         self.assertTrue(bus.disconnected)
         self.assertEqual(bus.handlers, [])
+
+    async def test_pinned_portal_owner_loss_closes_the_session_lifecycle(self) -> None:
+        bus = FakeBus()
+        portal = GlobalShortcutsPortal(bus, lambda _activation: None, bus.portal_owner)
+        portal._owner_match_installed = True
+        bus.emit(
+            signal_message(
+                DBUS_PATH,
+                DBUS_INTERFACE,
+                "NameOwnerChanged",
+                signature="sss",
+                body=[PORTAL_DESTINATION, bus.portal_owner, ":1.99"],
+                sender=DBUS_DESTINATION,
+            )
+        )
+        self.assertTrue(portal.closed.is_set())
+        await portal.close()
+        self.assertFalse(bus.match_rules)
 
     async def test_synchronous_callback_failure_does_not_escape_bus_handler(self) -> None:
         bus = FakeBus()
