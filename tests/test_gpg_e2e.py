@@ -293,6 +293,89 @@ class GpgEndToEndTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(result.stdout, b"")
 
+    def _worker(
+        self,
+        action: str,
+        data: bytes,
+        *,
+        recipients: str = "",
+        signer: str | None = None,
+        home: Path | None = None,
+        target: str = "desktop:test",
+        executable: str | None = None,
+    ) -> tuple[int, bytes]:
+        # Exercise the actual CLI without installing the checkout or searching PATH.
+        cli = Path(self.temp.name, "test-cli")
+        if not cli.exists():
+            cli.write_text(f"#!{sys.executable}\nfrom sealtext.cli import main\nraise SystemExit(main())\n")
+            cli.chmod(0o700)
+        env = self._env(home or self.alice_home)
+        env["PATH"] = self.temp.name
+        env["SEALTEXT_GPG"] = "untrusted-gpg"
+        worker = ROOT / "adapters" / "fcitx5" / "worker.py"
+        result = subprocess.run(
+            [sys.executable, str(worker), action, executable or str(cli),
+             signer or self.alice_fpr, target, recipients],
+            input=data, capture_output=True, env=env, timeout=10,
+        )
+        self.assertEqual(result.stderr, b"")
+        return result.returncode, result.stdout
+
+    def test_fcitx_worker_releases_only_after_cli_policy(self) -> None:
+        body = "試験 — exact trailing newline\n".encode()
+        code, armor = self._worker("seal", body, recipients=self.alice_fpr)
+        self.assertEqual(code, 0)
+        self.assertTrue(armor.startswith(b"-----BEGIN PGP MESSAGE-----"))
+        self.assertEqual(self._worker("stage", armor), (0, armor))
+        for action in ("commit", "insert", "reveal", "copy"):
+            with self.subTest(action=action):
+                self.assertEqual(self._worker(action, armor), (0, body))
+                self.assertEqual(self._worker(action, armor, target="other"), (1, b""))
+        self.assertEqual(self._worker("commit", armor, signer=self.bob_fpr), (1, b""))
+        self.assertEqual(self._worker("commit", armor + armor), (1, b""))
+        wrong_kind = self._worker("commit", self._seal(body), target="origin:https://example.invalid")
+        self.assertEqual(wrong_kind, (1, b""))
+        offset = armor.index(b"\n\n") + 2
+        tampered = armor[:offset] + b"AAAA" + armor[offset + 4:]
+        self.assertEqual(self._worker("commit", tampered), (1, b""))
+        self.assertEqual(self._worker("seal", b"before\0after", recipients=self.alice_fpr), (1, b""))
+
+    def test_fcitx_exact_recipients_are_independent_of_signer(self) -> None:
+        body = "🔒\ufeffe\u0301\r\n".encode()
+        for members in ([self.bob_fpr], [self.bob_fpr, self.alice_fpr]):
+            with self.subTest(count=len(members)):
+                code, armor = self._worker("seal", body, recipients=",".join(members))
+                self.assertEqual(code, 0)
+                metadata = self._inspect(armor)
+                self.assertEqual(metadata["headers"]["recipient-fingerprints"], ",".join(sorted(members)))
+                self.assertEqual(metadata["recipient_comparison"]["status"], "consistent")
+                self.assertEqual(len(metadata["outer_recipient_key_ids"]), len(members))
+                self.assertEqual(self._worker("commit", armor, home=self.bob_home), (0, body))
+                expected = (0, body) if self.alice_fpr in members else (1, b"")
+                self.assertEqual(self._worker("insert", armor), expected)
+
+    def test_fcitx_rejects_invalid_recipient_sets_and_path_lookup(self) -> None:
+        for recipients in (
+            "", "Bob", "bob@sealtext.invalid", self.bob_fpr[-16:], "0x" + self.bob_fpr,
+            self.bob_encryption_fpr, self.bob_fpr + ",", self.bob_fpr + "," + self.bob_fpr,
+            self.alice_fpr + "," + "A" * 40, self.alice_fpr + ",alias",
+        ):
+            with self.subTest(recipients=recipients):
+                self.assertEqual(self._worker("seal", b"test", recipients=recipients), (1, b""))
+        self.assertEqual(
+            self._worker("seal", b"test", recipients=self.bob_fpr, executable="test-cli"),
+            (1, b""),
+        )
+
+    def test_fcitx_does_not_release_on_recipient_warning(self) -> None:
+        for primary, options in ((self.alice_fpr, ()), (self.bob_fpr, ("--throw-keyids",))):
+            headers = build_headers(
+                issuer_fingerprint=self.alice_fpr, recipient_fingerprints=[primary],
+                target="desktop:test",
+            )
+            armor = self._encrypt(canonical_prefix(headers) + b"test", "--sign", *options)
+            self.assertEqual(self._worker("commit", armor, home=self.bob_home), (2, b""))
+
     def test_tampered_ciphertext_is_rejected(self) -> None:
         # Omit the optional armor CRC so the cryptographic integrity check runs.
         packets = self._gpg(self.bob_home, "--dearmor", input_data=self._seal(b"tamper evidence"))

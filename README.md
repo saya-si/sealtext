@@ -37,7 +37,7 @@ The command-line core establishes the cryptographic semantics. Desktop adapters 
 - **carry / forward** — move the exact ciphertext without decrypting it;
 - **grant / rekey** — decrypt locally and create a new signed object for a changed recipient set.
 
-An Fcitx5/Wayland adapter is planned. The initial core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
+The optional [Fcitx5 prototype](adapters/fcitx5/README.md) seals selections for explicit recipient fingerprints and inserts verified text directly into a focused field. Enabling PyQt6 adds a timed reveal and a separately confirmed clipboard copy. The reference CLI works independently of the desktop adapter.
 
 ## Two different authority classes
 
@@ -210,7 +210,7 @@ dependencies only.
 ## Roadmap
 
 - add rekey/grant with explicit provenance and supersession;
-- build an Fcitx5 adapter for selection replacement, transient reveal, and direct commit;
+- validate the Fcitx5 adapter with KDE's native Wayland input method and additional editors;
 - define a capability-only local broker protocol;
 - extend storage adapters without making storage cryptographically trusted;
 - perform clean-machine key recovery and independent security review.
