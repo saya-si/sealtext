@@ -82,6 +82,19 @@ def enter_private_session() -> None:
         raise PlatformError("could not create a private process session") from exc
 
 
+def exec_program(program: str, arguments: Sequence[str]) -> None:
+    """Enter the owned session, harden it, then execute one pinned program."""
+    path = Path(program)
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        raise PlatformError("worker program must be an absolute executable file")
+    enter_private_session()
+    disable_core_dumps()
+    try:
+        os.execv(str(path), [str(path), *arguments])
+    except OSError as exc:
+        raise PlatformError("could not execute the worker program") from exc
+
+
 def exec_sealtext_cli(arguments: Sequence[str]) -> None:
     """Enter the owned session, harden it, then replace self with the CLI."""
     enter_private_session()

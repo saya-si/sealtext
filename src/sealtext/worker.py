@@ -6,7 +6,7 @@ import sys
 from collections.abc import Sequence
 
 from .core import PlatformError
-from .runtime import exec_sealtext_cli
+from .runtime import exec_program, exec_sealtext_cli
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -15,7 +15,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("sealtext-worker: missing CLI operation", file=sys.stderr)
         return 2
     try:
-        exec_sealtext_cli(arguments)
+        if arguments[0] == "--program":
+            if len(arguments) < 3 or arguments[2] != "--":
+                print("sealtext-worker: expected --program ABSOLUTE -- ARG...", file=sys.stderr)
+                return 2
+            exec_program(arguments[1], arguments[3:])
+        else:
+            exec_sealtext_cli(arguments)
     except PlatformError as exc:
         print(f"sealtext-worker: {exc}", file=sys.stderr)
         return 6

@@ -40,6 +40,62 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(result.stdout.strip(), b"0 0 0 00000000")
 
+    def test_worker_executes_absolute_program_in_private_hardened_session(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory, "probe")
+            program.write_text(
+                "#!/usr/bin/python3\n"
+                "import os,pathlib,resource\n"
+                "print(os.getpid(),os.getpgrp(),os.getsid(0),"
+                "*resource.getrlimit(resource.RLIMIT_CORE),"
+                "pathlib.Path('/proc/self/coredump_filter').read_text().strip())\n"
+            )
+            program.chmod(0o700)
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(ROOT / "src")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-P",
+                    "-m",
+                    "sealtext.worker",
+                    "--program",
+                    str(program),
+                    "--",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        pid, group, session, soft, hard, memory_filter = result.stdout.split()
+        self.assertEqual((pid, group, session), (pid, pid, pid))
+        self.assertEqual((soft, hard, memory_filter), (b"0", b"0", b"00000000"))
+
+    def test_worker_rejects_relative_external_program(self) -> None:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT / "src")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-m",
+                "sealtext.worker",
+                "--program",
+                "relative-program",
+                "--",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 6)
+        self.assertNotIn(b"relative-program", result.stderr)
+
     def test_zero_memory_filter_survives_exec_even_when_dumpability_resets(self) -> None:
         inner = (
             "import ctypes,pathlib; "
