@@ -180,6 +180,10 @@ class DesktopMediator:
                 bus_address=self.settings.bus_address,
                 app_id=self.settings.app_id,
             )
+            # Host registration needs the portal to inspect this process. Apply
+            # the no-dump boundary immediately afterward, before a shortcut
+            # session exists or an activation can launch the private composer.
+            disable_core_dumps()
             await self.portal.create_session()
             self.bound_shortcuts = await self.portal.bind_shortcuts(
                 (
@@ -384,8 +388,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(remove_desktop_entry(xdg_data_home=auxiliary))
             return 0
 
-        disable_core_dumps()
         if action == "probe":
+            disable_core_dumps()
             return asyncio.run(_probe(auxiliary))
         assert settings is not None
         return asyncio.run(_run(settings))
