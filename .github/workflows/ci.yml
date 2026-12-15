@@ -77,10 +77,16 @@ jobs:
           python -m pip install .
           python -m pip install PySide6-Essentials==6.6.3
           python -c "import PySide6; assert PySide6.__version__.startswith('6.6.')"
-      - name: Exercise composer, private input, and process ownership
+      - name: Exercise composer, private input, signal relay, and process ownership
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m unittest tests.test_composer tests.test_shield_input tests.test_runtime -v
+        run: >-
+          python -m unittest
+          tests.test_composer
+          tests.test_shield_input
+          tests.test_signal_relay
+          tests.test_runtime
+          -v
 
   desktop-qt6:
     runs-on: ubuntu-latest
@@ -95,3 +101,27 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest tests.test_recognition tests.test_clipboard_recognizer -v
+
+  mediator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install mediator dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon0
+          python -m pip install '.[mediator]'
+      - name: Exercise transaction and portal providers
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: >-
+          python -m unittest
+          tests.test_mediator
+          tests.test_portal_shortcuts
+          tests.test_desktop_entry
+          tests.test_desktop_mediator
+          tests.test_signal_relay
+          -v
