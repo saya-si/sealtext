@@ -144,6 +144,13 @@ are separate adapter responsibilities. The
 keeps Fcitx optional; issue #14 tracks an IME-independent global-shortcut and
 return mediator.
 
+## Local keyring model
+
+Desktop interaction components share one [canonical OpenPGP certificate
+model](docs/keyring.md). It distinguishes public encryption recipients,
+configured secret signing identities, and configured secret decryption keys;
+UIDs remain labels while full primary fingerprints select authority.
+
 ## Offline Grist exports
 
 The [Grist row adapter](docs/grist.md) extracts six portable fields from
