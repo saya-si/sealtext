@@ -23,6 +23,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnupg
       - name: Install package
         run: python -m pip install .
+      - name: Install optional Qt composer for offscreen tests
+        if: matrix.python-version == '3.12'
+        run: |
+          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon0
+          python -m pip install '.[composer]'
+          python -c "from sealtext.shield import Composer"
       - name: Compile
         run: python -m compileall -q src tests
       - name: Test
