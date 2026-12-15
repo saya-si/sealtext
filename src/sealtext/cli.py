@@ -21,11 +21,14 @@ from .core import (
     open_body,
 )
 from .gpg import CryptoError, VerificationError, decrypt_and_verify, seal_to_stream
+from .keyring import list_certificates
+from .recognition import recognize_envelope
 
 EXIT_CRYPTO = 3
 EXIT_VERIFICATION = 4
 EXIT_POLICY = 5
 EXIT_PLATFORM = 6
+MAX_ARMORED_OBJECT = 128 * 1024
 
 
 def _add_expectations(parser: argparse.ArgumentParser) -> None:
@@ -92,6 +95,23 @@ def _parser() -> argparse.ArgumentParser:
     )
     inspect.add_argument(
         "--compact", action="store_true", help="emit compact JSON instead of indented JSON"
+    )
+
+    recognize = commands.add_parser(
+        "recognize",
+        help="parse envelope recipients without decrypting or exposing plaintext",
+    )
+    recognize.add_argument(
+        "--compact", action="store_true", help="emit compact JSON instead of indented JSON"
+    )
+    recognize.add_argument(
+        "--homedir",
+        help="absolute GnuPG home used only to match locally usable secret recipients",
+    )
+    recognize.add_argument(
+        "--without-local-keys",
+        action="store_true",
+        help="report envelope recipient IDs without enumerating a local secret keyring",
     )
 
     open_parser = commands.add_parser(
@@ -187,6 +207,24 @@ def _run_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_recognize(args: argparse.Namespace) -> int:
+    if sys.stdin.isatty():
+        raise PolicyError("recognize requires one armored object on standard input")
+    data = sys.stdin.buffer.read(MAX_ARMORED_OBJECT + 1)
+    if len(data) > MAX_ARMORED_OBJECT:
+        raise FormatError("armored object exceeds the recognition limit")
+    certificates = () if args.without_local_keys else list_certificates(
+        gpg_bin=args.gpg, homedir=args.homedir, secret=True
+    )
+    metadata = recognize_envelope(data, certificates).metadata()
+    if args.compact:
+        json.dump(metadata, sys.stdout, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    else:
+        json.dump(metadata, sys.stdout, ensure_ascii=False, sort_keys=True, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
 def _warn_recipients(comparison: dict[str, object]) -> None:
     status = comparison["status"]
     if status != "consistent":
@@ -239,6 +277,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_seal(args)
         if args.command_name == "inspect":
             return _run_inspect(args)
+        if args.command_name == "recognize":
+            return _run_recognize(args)
         if args.command_name in {"open", "read"}:
             return _run_open(args)
         if args.command_name == "use":

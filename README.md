@@ -37,7 +37,7 @@ The command-line core establishes the cryptographic semantics. Desktop adapters 
 - **carry / forward** — move the exact ciphertext without decrypting it;
 - **grant / rekey** — decrypt locally and create a new signed object for a changed recipient set.
 
-An Fcitx5/Wayland adapter is planned. The initial core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
+Optional Fcitx5/Wayland and Qt6 interaction adapters are developed outside the portable core. The core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
 
 ## Two different authority classes
 
@@ -90,6 +90,16 @@ printf '%s' 'a private value' |
     --target 'project:example' \
   > value.seal
 ```
+
+Recognize the visible outer recipients without decrypting or learning the signer:
+
+```bash
+sealtext recognize --homedir "$GNUPGHOME" < value.seal
+```
+
+This reports visible recipient key IDs and locally usable secret-key matches.
+Hidden recipients remain indeterminate. The result is envelope metadata, not
+an authenticated claim about the signed payload.
 
 Inspect authenticated metadata without releasing the body:
 
@@ -216,3 +226,7 @@ dependencies only.
 - perform clean-machine key recovery and independent security review.
 
 Licensed under Apache-2.0.
+
+## Desktop interaction adapters
+
+See [`adapters/desktop/README.md`](adapters/desktop/README.md).
