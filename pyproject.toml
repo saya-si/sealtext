@@ -23,8 +23,12 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+composer = ["PySide6-Essentials>=6.6,<7"]
+
 [project.scripts]
 sealtext = "sealtext.cli:main"
+sealtext-compose = "sealtext.composer:main"
 
 [project.urls]
 Homepage = "https://github.com/saya-si/sealtext"

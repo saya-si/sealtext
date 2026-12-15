@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added an optional Qt 6 private composer, local recipient and signer selection, and piped context input for `sealtext seal`.
 - Specified the Sealtext 1 packet profile, canonical fields, extensions and version handling.
 - Enforced primary fingerprints when sealing and reported visible recipient discrepancies on inspection and release.
 - Tightened verification before release. Earlier experimental objects using compressed data, text signatures or other unsupported envelopes may now be rejected.

@@ -119,6 +119,23 @@ sealtext use \
 
 `open` refuses interactive terminal disclosure unless `--allow-terminal` is also present. `seal` refuses echoed terminal input unless `--prompt` is requested.
 
+## Private composer
+
+The optional [Qt 6 composer](docs/composer.md) opens a separate private
+window. Choose recipients and a signer by full primary fingerprint from
+the configured `GNUPGHOME`. Wait for the message field to have focus before
+typing. Only the resulting encrypted message goes to stdout.
+
+```sh
+python3 -m pip install '.[composer]'
+sealtext-compose --stdout > note.seal
+```
+
+Use `sealtext-compose --copy` for explicit ciphertext clipboard delivery.
+The [stdin/stdout contract](docs/composer.md#contract-for-a-future-fcitx-adapter)
+describes how a future adapter can insert ciphertext. The standalone composer
+does not install an input method or a global shortcut.
+
 ## Offline Grist exports
 
 The [Grist row adapter](docs/grist.md) extracts six portable fields from
