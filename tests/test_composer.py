@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -7,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
@@ -21,6 +23,7 @@ if HAS_QT:
     from PySide6.QtCore import QEvent, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
+    import sealtext.shield as shield
     from sealtext.shield import Composer
 
 BODY = "private-test-value 🌐\n雪 and cafe\u0301\n"
@@ -46,6 +49,21 @@ class ComposerTests(unittest.TestCase):
         self.clipboard = self.app.clipboard()
         self.clipboard.setText("unchanged")
         self.addCleanup(self.clipboard.clear)
+
+    def fake_worker(self, name: str, source: str) -> Path:
+        path = Path(self.home.name) / name
+        path.write_text(
+            "import os\nos.setsid()\n" + source,
+            encoding="utf-8",
+        )
+        return path
+
+    def worker_patch(self, path: Path):
+        return patch.object(
+            shield,
+            "_worker_command",
+            return_value=(sys.executable, [str(path)]),
+        )
 
     def compose(self, dialog):
         dialog.show()
@@ -131,17 +149,22 @@ class ComposerTests(unittest.TestCase):
 
     def test_failure_discard_and_cancellation_during_seal(self):
         # Even a child that echoes the entire private pipe must never publish it.
-        child = Path(self.home.name) / "fake"
         for case in ("echo", "nonzero", "cancel", "timeout"):
             with self.subTest(case=case):
-                command = "tee /dev/stderr" if case == "echo" else "cat; exit 4"
-                if case in ("cancel", "timeout"):
-                    command = "exec sleep 10"
-                child.write_text("#!/bin/sh\n" + command + "\n")
-                child.chmod(0o700)
+                if case == "echo":
+                    source = (
+                        "import sys\n"
+                        "data=sys.stdin.buffer.read()\n"
+                        "sys.stderr.buffer.write(data)\n"
+                    )
+                elif case == "nonzero":
+                    source = "import sys\nsys.stdin.buffer.read()\nraise SystemExit(4)\n"
+                else:
+                    source = "import time\ntime.sleep(10)\n"
+                child = self.fake_worker(f"fake-{case}.py", source)
                 dialog = Composer(CHOICES, CHOICES, copy=True)
                 self.prepare(dialog)
-                with patch.object(sys, "executable", str(child)):
+                with self.worker_patch(child):
                     dialog.primary.click()
                     if case == "timeout":
                         dialog.timer.start(1)
@@ -199,13 +222,143 @@ class ComposerTests(unittest.TestCase):
             seal.assert_called_once_with()
         dialog.reject()
 
+    def test_success_terminates_lingering_descendants_before_acceptance(self):
+        pidfile = Path(self.home.name) / "success-descendant.pid"
+        packets = (
+            b"\x84\x0b\x03"
+            + bytes.fromhex("0123456789ABCDEF")
+            + b"\x12\x00"
+            + b"\xd2\x01\x01"
+        )
+        armor = (
+            b"-----BEGIN PGP MESSAGE-----\n\n"
+            + base64.b64encode(packets)
+            + b"\n-----END PGP MESSAGE-----\n"
+        )
+        source = (
+            "import pathlib,subprocess,sys\n"
+            "child=subprocess.Popen([sys.executable,'-c',"
+            "'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)'],"
+            "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+            f"pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))\n"
+            "sys.stdin.buffer.read()\n"
+            f"sys.stdout.buffer.write({armor!r})\n"
+        )
+        child = self.fake_worker("success-with-descendant.py", source)
+        dialog = Composer(CHOICES, CHOICES)
+        self.prepare(dialog)
+        with self.worker_patch(child):
+            dialog.primary.click()
+            self.wait(dialog)
+        self.assertEqual(dialog.exit_code, 0)
+        self.assertEqual(dialog.ciphertext, armor)
+        self.assertTrue(pidfile.exists())
+        descendant = int(pidfile.read_text().strip())
+
+        def running(pid: int) -> bool:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+            except FileNotFoundError:
+                return False
+            return state not in {"Z", "X"}
+
+        for _ in range(200):
+            if not running(descendant):
+                break
+            QTest.qWait(10)
+        self.assertFalse(running(descendant), "owned descendant survived successful transaction")
+
+    def test_worker_command_is_independent_of_qt_unix_flags(self):
+        program, arguments = shield._worker_command(["seal", "--context-stdin"])
+        self.assertEqual(program, sys.executable)
+        self.assertEqual(
+            arguments,
+            ["-P", "-m", "sealtext.worker", "seal", "--context-stdin"],
+        )
+
+    def test_ctrl_enter_in_metadata_fields_invokes_seal(self):
+        class RecordingComposer(Composer):
+            def __init__(self):
+                self.seal_calls = 0
+                super().__init__(CHOICES, CHOICES)
+
+            def _seal(self):
+                self.seal_calls += 1
+
+        dialog = RecordingComposer()
+        self.prepare(dialog)
+        QTest.keyClick(dialog.kind, Qt.Key_Return, Qt.ControlModifier)
+        QTest.keyClick(dialog.target, Qt.Key_Return, Qt.ControlModifier)
+        self.assertEqual(dialog.seal_calls, 2)
+        dialog.reject()
+
+    def test_cancel_terminates_descendants_in_private_process_group(self):
+        pidfile = Path(self.home.name) / "descendant.pid"
+        source = (
+            "import pathlib,subprocess,sys,time\n"
+            "child=subprocess.Popen([sys.executable,'-c',"
+            "'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)'])\n"
+            f"pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))\n"
+            "time.sleep(30)\n"
+        )
+        child = self.fake_worker("spawn-descendant.py", source)
+        dialog = Composer(CHOICES, CHOICES)
+        self.prepare(dialog)
+        with self.worker_patch(child):
+            dialog.primary.click()
+            for _ in range(200):
+                if pidfile.exists() and dialog._process_group is not None:
+                    break
+                QTest.qWait(10)
+            self.assertTrue(pidfile.exists())
+            self.assertIsNotNone(dialog._process_group)
+            descendant = int(pidfile.read_text().strip())
+            dialog.cancel.click()
+
+        self.assertIsNone(dialog.process)
+        self.assertIsNone(dialog._process_group)
+        self.assertEqual(dialog.body.text(), "")
+
+        def running(pid: int) -> bool:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+            except FileNotFoundError:
+                return False
+            return state not in {"Z", "X"}
+
+        for _ in range(200):
+            if not running(descendant):
+                break
+            QTest.qWait(10)
+        self.assertFalse(running(descendant), "owned descendant survived shield cancellation")
+
     def test_unavailable_keyring(self):
         out, err = io.StringIO(), io.StringIO()
-        with patch.object(composer, "list_identities", side_effect=KeyringError(BODY)):
+        with (
+            patch.object(composer, "disable_core_dumps") as harden,
+            patch.object(composer, "list_identities", side_effect=KeyringError(BODY)),
+        ):
             with redirect_stdout(out), redirect_stderr(err):
                 self.assertEqual(composer.main([]), 3)
+            harden.assert_called_once_with()
         self.assertEqual(out.getvalue(), "")
         self.assertNotIn(BODY, err.getvalue())
+
+    def test_composer_fails_closed_when_core_dump_hardening_fails(self):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(
+                composer,
+                "disable_core_dumps",
+                side_effect=composer.PlatformError("private path"),
+            ),
+            patch.object(composer, "list_identities") as keys,
+        ):
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(composer.main([]), 3)
+        keys.assert_not_called()
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("private path", err.getvalue())
 
     def test_external_focus_cancels_pending_cli_without_responding_to_target(self):
         from PySide6.QtWidgets import QLineEdit
@@ -255,7 +408,7 @@ class ComposerTests(unittest.TestCase):
             self.assertEqual(
                 args,
                 [
-                    "-P", "-m", "sealtext", "seal", "--context-stdin",
+                    "-P", "-m", "sealtext.worker", "seal", "--context-stdin",
                     "--signer", signers[1].fingerprint,
                     "--recipient", recipients[0].fingerprint,
                     "--recipient", recipients[1].fingerprint,

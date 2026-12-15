@@ -21,11 +21,13 @@ from .core import (
     open_body,
 )
 from .gpg import CryptoError, VerificationError, decrypt_and_verify, seal_to_stream
+from .runtime import disable_core_dumps
 
 EXIT_CRYPTO = 3
 EXIT_VERIFICATION = 4
 EXIT_POLICY = 5
 EXIT_PLATFORM = 6
+
 
 
 def _add_expectations(parser: argparse.ArgumentParser) -> None:
@@ -251,6 +253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        disable_core_dumps()
         if args.command_name == "seal":
             return _run_seal(args)
         if args.command_name == "inspect":

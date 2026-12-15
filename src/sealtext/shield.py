@@ -6,6 +6,8 @@ application never sees the draft, recipient choice, or preedit.
 
 from __future__ import annotations
 
+import os
+import signal
 import sys
 from io import BytesIO
 
@@ -34,6 +36,10 @@ from .shield_input import ShieldInput
 
 _FOCUS_POLICIES = frozenset({"mask", "cancel", "ignore"})
 _STAGES = frozenset({"compose", "address"})
+def _worker_command(arguments: list[str]) -> tuple[str, list[str]]:
+    """Return the Qt-version-independent private-session trampoline."""
+    return sys.executable, ["-P", "-m", "sealtext.worker", *arguments]
+
 
 
 class Composer(QDialog):
@@ -58,6 +64,7 @@ class Composer(QDialog):
         self.ciphertext = b""
         self.exit_code = 1
         self.process: QProcess | None = None
+        self._process_group: int | None = None
         self._paused = False
         self._status_before_pause = ""
         self._placed = False
@@ -234,6 +241,8 @@ class Composer(QDialog):
         self.recipients.itemSelectionChanged.connect(self._update_choices)
         self.kind.textChanged.connect(self._update_choices)
         self.target.textChanged.connect(self._update_choices)
+        self.kind.submitRequested.connect(self._seal)
+        self.target.submitRequested.connect(self._seal)
         self.mask.toggled.connect(self._mask_changed)
         self.body.textChanged.connect(self._resize_inline)
         self.body.submitRequested.connect(self._continue_to_address)
@@ -361,20 +370,68 @@ class Composer(QDialog):
         self.primary.setEnabled(False)
         self.edit_button.setEnabled(False)
         self.status.setText("Signing and encrypting…")
-        args = ["-P", "-m", "sealtext", "seal", "--context-stdin", "--signer", signer]
+        args = ["seal", "--context-stdin", "--signer", signer]
         for recipient in recipients:
             args.extend(["--recipient", recipient])
         process = self.process = QProcess(self)
+        self._process_group = None
         process.setStandardErrorFile(QProcess.nullDevice())
+        process.started.connect(lambda: self._remember_process_group(process))
         process.finished.connect(self._finished)
         process.errorOccurred.connect(self._fail)
+        program, worker_arguments = _worker_command(args)
         self.timer.start(120_000)
-        process.start(sys.executable, args)
+        process.start(program, worker_arguments)
         if process.write(data) != len(data):
             self._fail()
             return
         process.closeWriteChannel()
         self._clear()
+
+    def _remember_process_group(self, process: QProcess) -> None:
+        if self.process is not process:
+            return
+        pid = int(process.processId())
+        self._process_group = pid if pid > 0 else None
+
+    @staticmethod
+    def _group_exists(group: int) -> bool:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def _terminate_owned_process(self, process: QProcess, group: int | None) -> None:
+        """Terminate the CLI and every descendant in its private session.
+
+        The shared GnuPG agent is outside this new session and is not touched.
+        """
+        if group is None:
+            pid = int(process.processId())
+            group = pid if pid > 0 else None
+        signaled_group = False
+        if group is not None:
+            try:
+                os.killpg(group, signal.SIGTERM)
+                signaled_group = True
+            except ProcessLookupError:
+                # The worker may not yet have reached setsid(). Terminate the
+                # QProcess leader directly; it cannot then create the session.
+                process.terminate()
+        else:
+            process.terminate()
+        if not process.waitForFinished(350) or (group is not None and self._group_exists(group)):
+            if group is not None and (signaled_group or self._group_exists(group)):
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                process.kill()
+        process.waitForFinished(1000)
 
     def _finished(self, code: int, status: QProcess.ExitStatus) -> None:
         process = self.process
@@ -392,6 +449,11 @@ class Composer(QDialog):
         except FormatError:
             self._fail()
             return
+        # A successful CLI result still closes the complete transaction. Any
+        # lingering descendant in the private session is a leak, not part of
+        # the accepted ciphertext result.
+        group, self._process_group = self._process_group, None
+        self._terminate_owned_process(process, group)
         self.process = None
         self.exit_code = 0
         if self.copy:
@@ -418,9 +480,9 @@ class Composer(QDialog):
     def reject(self) -> None:
         self.timer.stop()
         process, self.process = self.process, None
+        group, self._process_group = self._process_group, None
         if process is not None:
-            process.kill()
-            process.waitForFinished(1000)
+            self._terminate_owned_process(process, group)
         self._clear()
         super().reject()
 

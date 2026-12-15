@@ -7,7 +7,9 @@ import os
 import sys
 from collections.abc import Sequence
 
+from .core import PlatformError
 from .keyring import KeyringError, list_identities
+from .runtime import disable_core_dumps
 
 
 def _anchor(value: str) -> tuple[int, int, int, int]:
@@ -52,6 +54,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .shield import Composer
     except ImportError:
         print("sealtext-compose: install the optional composer dependencies", file=sys.stderr)
+        return 3
+
+    try:
+        disable_core_dumps()
+    except PlatformError:
+        print("sealtext-compose: could not harden the private composer", file=sys.stderr)
         return 3
 
     try:

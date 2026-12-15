@@ -147,6 +147,17 @@ requires local secret material on the actual signing key. An absent secret, a
 stub or a card serial alone does not establish availability. The CLI checks
 the selected primaries again when sealing.
 
+The private composer sets `RLIMIT_CORE=0`, writes and verifies a zero Linux
+`coredump_filter`, and verifies `PR_SET_DUMPABLE=0`; it fails closed before
+reading keys or creating the shield. Dumpability blocks piped collectors and
+ptrace-style access to the plaintext-owning process. The zero memory-map filter
+survives `exec`, covering GnuPG descendants even on hosts where exec resets
+dumpability. Each seal request starts through `sealtext.worker`, which creates
+a private POSIX session/process group and reapplies the same boundary before
+replacing itself with the CLI. GnuPG inherits that group and resource limit; the shared GnuPG
+agent does not. Cancellation, timeout, context loss, and successful completion
+all drain the owned process group before the transaction is considered closed.
+
 The private fields take direct key events. External input methods,
 surrounding-text queries, clipboard editing, automatic selection export and
 drag-and-drop are deliberately unavailable. Masking still exposes length and

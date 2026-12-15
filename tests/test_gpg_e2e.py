@@ -288,8 +288,11 @@ class GpgEndToEndTests(unittest.TestCase):
         body = b"capability-like delivery"
         ciphertext = self._seal(body)
         child = (
-            "import sys; data=sys.stdin.buffer.read(); "
-            "raise SystemExit(0 if data == b'capability-like delivery' else 17)"
+            "import pathlib,resource,sys; data=sys.stdin.buffer.read(); "
+            "limit=resource.getrlimit(resource.RLIMIT_CORE); "
+            "memory_filter=pathlib.Path('/proc/self/coredump_filter').read_text().strip(); "
+            "raise SystemExit(0 if data == b'capability-like delivery' "
+            "and limit == (0, 0) and memory_filter == '00000000' else 17)"
         )
         result = self._cli(
             self.bob_home,
