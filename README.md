@@ -161,6 +161,25 @@ model](docs/keyring.md). It distinguishes public encryption recipients,
 configured secret signing identities, and configured secret decryption keys;
 UIDs remain labels while full primary fingerprints select authority.
 
+## IME-independent global invocation
+
+The optional [desktop mediator](docs/mediator.md) registers **Shielded Compose**
+through the XDG GlobalShortcuts portal. It launches the same two-stage private
+shield without requiring Fcitx and initially returns only through explicit
+ciphertext clipboard delivery. A pure transaction model already defines the
+stricter context revalidation required by later Fcitx or accessibility insertion
+backends.
+
+```sh
+python3 -m pip install '.[mediator]'
+sealtext-mediator --probe
+sealtext-mediator --install-desktop-entry
+sealtext-mediator \
+  --composer /absolute/venv/bin/sealtext-compose \
+  --gpg-home /absolute/gnupg/home \
+  --preferred-trigger CTRL+E
+```
+
 ## Offline Grist exports
 
 The [Grist row adapter](docs/grist.md) extracts six portable fields from

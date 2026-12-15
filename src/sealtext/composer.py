@@ -83,7 +83,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         focus_loss_policy=args.focus_loss,
         anchor=anchor,
     )
-    dialog.exec()
+    from .signal_relay import ShutdownSignalRelay
+
+    with ShutdownSignalRelay(dialog.reject, parent=dialog):
+        dialog.exec()
     if dialog.exit_code == 3:
         print("sealtext-compose: sealing failed or timed out", file=sys.stderr)
     if dialog.exit_code == 0 and not args.copy:
