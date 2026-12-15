@@ -13,6 +13,7 @@ import json
 import os
 import re
 import signal
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +70,7 @@ class ComposerSupervisor:
         self.process: asyncio.subprocess.Process | None = None
         self.wait_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._stopping = False
 
     @property
     def active(self) -> bool:
@@ -76,7 +78,7 @@ class ComposerSupervisor:
 
     async def activate(self, activation: ShortcutActivation) -> bool:
         async with self._lock:
-            if self.active:
+            if self._stopping or self.active:
                 return False
             environment = os.environ.copy()
             if self.settings.gpg_home:
@@ -121,10 +123,9 @@ class ComposerSupervisor:
 
     async def stop(self) -> None:
         async with self._lock:
+            self._stopping = True
             process = self.process
             task = self.wait_task
-            self.process = None
-            self.wait_task = None
         if process is None:
             return
         group = process.pid
@@ -150,6 +151,11 @@ class ComposerSupervisor:
                 await task
             except asyncio.CancelledError:
                 pass
+        async with self._lock:
+            if self.process is process:
+                self.process = None
+            if self.wait_task is task:
+                self.wait_task = None
 
 
 class DesktopMediator:
@@ -195,18 +201,42 @@ class DesktopMediator:
             raise
 
     async def run(self) -> None:
-        await self.start()
-        assert self.portal is not None
-        portal_closed = asyncio.create_task(self.portal.closed.wait())
+        if self.stop_event.is_set():
+            await self.close()
+            return
+        startup = asyncio.create_task(self.start())
         stop_requested = asyncio.create_task(self.stop_event.wait())
+        portal_closed: asyncio.Task[bool] | None = None
         try:
+            done, _ = await asyncio.wait(
+                {startup, stop_requested},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if startup not in done:
+                startup.cancel()
+                await asyncio.gather(startup, return_exceptions=True)
+                return
+            await startup  # Propagate startup errors after its own partial cleanup.
+            assert self.portal is not None
+            if stop_requested.done() and stop_requested.result():
+                return
+            portal_closed = asyncio.create_task(self.portal.closed.wait())
             await asyncio.wait(
                 {portal_closed, stop_requested},
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
-            portal_closed.cancel()
+            if not startup.done():
+                startup.cancel()
             stop_requested.cancel()
+            if portal_closed is not None:
+                portal_closed.cancel()
+            await asyncio.gather(
+                startup,
+                stop_requested,
+                *(() if portal_closed is None else (portal_closed,)),
+                return_exceptions=True,
+            )
             await self.close()
 
     async def close(self) -> None:
@@ -220,7 +250,13 @@ class DesktopMediator:
 
 
 def _default_composer() -> str | None:
-    candidate = Path(sys.executable).resolve().parent / "sealtext-compose"
+    launcher = Path(sys.argv[0])
+    if not launcher.is_absolute():
+        located = shutil.which(str(launcher))
+        if located is None:
+            return None
+        launcher = Path(located)
+    candidate = launcher.absolute().parent / "sealtext-compose"
     return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
 
 

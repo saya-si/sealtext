@@ -100,6 +100,8 @@ class FakeBus:
         self.emit_responses = True
         self.version = 2
         self.registered_app_id = None
+        self.portal_started = False
+        self.hang_request_close = False
 
     def add_message_handler(self, handler):
         self.handlers.append(handler)
@@ -116,8 +118,23 @@ class FakeBus:
         if (
             message.interface == DBUS_INTERFACE
             and message.path == DBUS_PATH
+            and message.member == "StartServiceByName"
+        ):
+            self.portal_started = True
+            return method_return(message, signature="u", body=[1])
+        if (
+            message.interface == DBUS_INTERFACE
+            and message.path == DBUS_PATH
             and message.member == "GetNameOwner"
         ):
+            if not self.portal_started:
+                return Message(
+                    message_type=MessageType.ERROR,
+                    reply_serial=message.serial or 1,
+                    error_name="org.freedesktop.DBus.Error.NameHasNoOwner",
+                    signature="s",
+                    body=["no owner"],
+                )
             return method_return(
                 message,
                 signature="s",
@@ -154,8 +171,7 @@ class FakeBus:
                 self.emit(
                     signal_message(
                         handle,
-                        REGISTRY_INTERFACE,
-    REQUEST_INTERFACE,
+                        REQUEST_INTERFACE,
                         "Response",
                         signature="ua{sv}",
                         body=[
@@ -186,8 +202,7 @@ class FakeBus:
                 self.emit(
                     signal_message(
                         handle,
-                        REGISTRY_INTERFACE,
-    REQUEST_INTERFACE,
+                        REQUEST_INTERFACE,
                         "Response",
                         signature="ua{sv}",
                         body=[0, {"shortcuts": Variant("a(sa{sv})", shortcuts)}],
@@ -196,6 +211,8 @@ class FakeBus:
                 )
             return method_return(message, signature="o", body=[handle])
         if message.interface in {REQUEST_INTERFACE, SESSION_INTERFACE} and message.member == "Close":
+            if message.interface == REQUEST_INTERFACE and self.hang_request_close:
+                await asyncio.Event().wait()
             return method_return(message)
         raise AssertionError(f"unexpected portal call: {message.interface}.{message.member}")
 
@@ -257,6 +274,34 @@ class PortalRequestTests(unittest.IsolatedAsyncioTestCase):
         )
         router.close()
 
+    async def test_timeout_does_not_hang_when_request_close_is_unresponsive(self) -> None:
+        bus = FakeBus()
+        bus.emit_responses = False
+        bus.hang_request_close = True
+        router = PortalRequestRouter(bus, bus.portal_owner)
+        token = "sealtext_abort_timeout"
+        path = request_path(bus.unique_name, token)
+        message = Message(
+            destination=PORTAL_DESTINATION,
+            path=PORTAL_PATH,
+            interface=GLOBAL_SHORTCUTS_INTERFACE,
+            member="CreateSession",
+            signature="a{sv}",
+            body=[{"handle_token": Variant("s", token)}],
+        )
+        with patch("sealtext.portal_shortcuts._ABORT_TIMEOUT_SECONDS", 0.01):
+            with self.assertRaises(PortalError):
+                await asyncio.wait_for(
+                    router.call(
+                        message,
+                        expected_path=path,
+                        operation="bounded abort test",
+                        timeout=0.01,
+                    ),
+                    0.2,
+                )
+        router.close()
+
 
 @unittest.skipIf(Message is None, "install the mediator extra to run portal tests")
 class GlobalShortcutsTests(unittest.IsolatedAsyncioTestCase):
@@ -267,6 +312,38 @@ class GlobalShortcutsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PortalError):
             await GlobalShortcutsPortal._register_host_app(bus, "invalid-app-id")
 
+    async def test_connect_activates_then_registers_before_portal_api_use(self) -> None:
+        bus = FakeBus()
+
+        class Factory:
+            def __init__(self, value):
+                self.value = value
+
+            def __call__(self, **_kwargs):
+                return self
+
+            async def connect(self):
+                return self.value
+
+        with patch("sealtext.portal_shortcuts.MessageBus", new=Factory(bus)):
+            portal = await GlobalShortcutsPortal.connect(
+                lambda _activation: None,
+                app_id="si.saya.Sealtext",
+            )
+        calls = [(call.interface, call.member) for call in bus.calls]
+        self.assertEqual(
+            calls[:5],
+            [
+                (DBUS_INTERFACE, "StartServiceByName"),
+                (DBUS_INTERFACE, "GetNameOwner"),
+                (REGISTRY_INTERFACE, "Register"),
+                (DBUS_INTERFACE, "GetNameOwner"),
+                (PROPERTIES_INTERFACE, "Get"),
+            ],
+        )
+        self.assertEqual(bus.registered_app_id, "si.saya.Sealtext")
+        await portal.close()
+
     async def test_create_bind_activate_and_close(self) -> None:
         bus = FakeBus()
         activations: list[ShortcutActivation] = []
@@ -274,6 +351,7 @@ class GlobalShortcutsTests(unittest.IsolatedAsyncioTestCase):
         async def activated(value: ShortcutActivation) -> None:
             activations.append(value)
 
+        bus.portal_started = True
         portal = GlobalShortcutsPortal(bus, activated, bus.portal_owner)
         portal.version = await portal._read_version()
         self.assertEqual(portal.version, 2)

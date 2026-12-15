@@ -16,6 +16,7 @@ from sealtext.desktop_mediator import (
     ComposerSupervisor,
     DesktopMediator,
     MediatorSettings,
+    _default_composer,
     parse_args,
 )
 from sealtext.portal_shortcuts import ShortcutActivation
@@ -85,6 +86,19 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(action, "probe")
         self.assertIsNone(auxiliary)
 
+    def test_default_composer_uses_invoked_script_directory_not_resolved_python(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mediator = root / "sealtext-mediator"
+            composer = root / "sealtext-compose"
+            mediator.write_text("#!/usr/bin/python3\n")
+            composer.write_text("#!/usr/bin/python3\n")
+            mediator.chmod(0o700)
+            composer.chmod(0o700)
+            with patch.object(desktop_mediator.sys, "argv", [str(mediator)]):
+                self.assertEqual(_default_composer(), str(composer))
+
+
 
 class ComposerSupervisorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -139,6 +153,26 @@ class ComposerSupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(supervisor.active)
         with self.assertRaises(ProcessLookupError):
             os.killpg(group, 0)
+
+    async def test_activation_is_rejected_as_soon_as_shutdown_begins(self) -> None:
+        marker = self.root / "stopping"
+        composer = self.script(
+            "import pathlib,signal,time\n"
+            f"pathlib.Path({str(marker)!r}).write_text('started')\n"
+            "signal.signal(signal.SIGTERM,lambda *_:time.sleep(0.1))\n"
+            "time.sleep(30)\n"
+        )
+        supervisor = ComposerSupervisor(
+            MediatorSettings(str(composer), None, None, "", None)
+        )
+        supervisor.GRACE_SECONDS = 0.02
+        self.assertTrue(await supervisor.activate(activation()))
+        await self.wait_for(marker)
+        stopping = asyncio.create_task(supervisor.stop())
+        await asyncio.sleep(0)
+        self.assertFalse(await supervisor.activate(activation("during-stop")))
+        await stopping
+        self.assertFalse(supervisor.active)
 
     async def test_no_activation_token_is_removed_and_exit_clears_slot(self) -> None:
         marker = self.root / "token"
@@ -242,6 +276,34 @@ class DesktopMediatorTests(unittest.IsolatedAsyncioTestCase):
                     await mediator.start()
             self.assertIsNone(mediator.portal)
             self.assertEqual(portal.closed_calls, 1)
+
+    async def test_shutdown_cancels_pending_startup_and_closes_partial_portal(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            composer = Path(directory) / "composer"
+            composer.write_text("#!/bin/sh\nexit 0\n")
+            composer.chmod(0o700)
+            mediator = DesktopMediator(
+                MediatorSettings(str(composer), None, "CTRL+E", "", None)
+            )
+            portal = FakePortal()
+            entered = asyncio.Event()
+
+            async def pending_bind(_shortcuts, *, parent_window=""):
+                entered.set()
+                await asyncio.Event().wait()
+
+            portal.bind_shortcuts = pending_bind
+            with patch.object(
+                desktop_mediator.GlobalShortcutsPortal,
+                "connect",
+                new=AsyncMock(return_value=portal),
+            ):
+                running = asyncio.create_task(mediator.run())
+                await asyncio.wait_for(entered.wait(), 0.5)
+                mediator.request_stop()
+                await asyncio.wait_for(running, 0.5)
+            self.assertEqual(portal.closed_calls, 1)
+            self.assertIsNone(mediator.portal)
 
     async def test_probe_reports_version_without_creating_session(self) -> None:
         portal = FakePortal()

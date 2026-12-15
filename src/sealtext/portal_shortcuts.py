@@ -33,6 +33,10 @@ DBUS_PATH = "/org/freedesktop/DBus"
 DBUS_INTERFACE = "org.freedesktop.DBus"
 REGISTRY_INTERFACE = "org.freedesktop.host.portal.Registry"
 
+_PORTAL_START_SUCCESS = frozenset({1, 2})
+_ABORT_TIMEOUT_SECONDS = 1.0
+_CLOSE_TIMEOUT_SECONDS = 1.0
+
 _OBJECT_ELEMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _SHORTCUT_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 _TRIGGER = re.compile(r"(?:(?:CTRL|ALT|SHIFT|NUM|LOGO)\+)*[A-Za-z0-9_]{1,64}\Z")
@@ -235,8 +239,9 @@ class PortalRequestRouter:
                 future.cancel()
 
     async def abort(self, path: str) -> None:
-        try:
-            await self.bus.call(
+        """Best-effort request cancellation that cannot defeat the caller deadline."""
+        task = asyncio.create_task(
+            self.bus.call(
                 Message(
                     destination=PORTAL_DESTINATION,
                     path=path,
@@ -244,8 +249,12 @@ class PortalRequestRouter:
                     member="Close",
                 )
             )
-        except Exception:
-            pass
+        )
+        try:
+            await asyncio.wait_for(task, _ABORT_TIMEOUT_SECONDS)
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 ActivationCallback = Callable[[ShortcutActivation], Awaitable[None] | None]
@@ -287,10 +296,14 @@ class GlobalShortcutsPortal:
         ).connect()
         portal: GlobalShortcutsPortal | None = None
         try:
-            owner = await cls._read_portal_owner(bus)
+            await cls._activate_portal_service(bus)
+            owner_before = await cls._read_portal_owner(bus)
             if app_id is not None:
                 await cls._register_host_app(bus, app_id)
-            portal = cls(bus, callback, owner)
+                owner_after = await cls._read_portal_owner(bus)
+                if owner_after != owner_before:
+                    raise PortalError("desktop portal restarted during host registration")
+            portal = cls(bus, callback, owner_before)
             portal.version = await portal._read_version()
             if portal.version < 1:
                 raise PortalError("desktop portal does not provide GlobalShortcuts")
@@ -304,6 +317,27 @@ class GlobalShortcutsPortal:
                 except Exception:
                     pass
             raise
+
+    @staticmethod
+    async def _activate_portal_service(bus: Any) -> None:
+        """Start the D-Bus activatable portal without making a portal API call."""
+        reply = await bus.call(
+            Message(
+                destination=DBUS_DESTINATION,
+                path=DBUS_PATH,
+                interface=DBUS_INTERFACE,
+                member="StartServiceByName",
+                signature="su",
+                body=[PORTAL_DESTINATION, 0],
+            )
+        )
+        _message_error(reply, "desktop portal activation")
+        if (
+            len(reply.body) != 1
+            or type(reply.body[0]) is not int
+            or reply.body[0] not in _PORTAL_START_SUCCESS
+        ):
+            raise PortalError("session bus could not activate the desktop portal")
 
     @staticmethod
     async def _read_portal_owner(bus: Any) -> str:
@@ -533,8 +567,8 @@ class GlobalShortcutsPortal:
         self._closed = True
         handle, self.session_handle = self.session_handle, None
         if handle is not None:
-            try:
-                await self.bus.call(
+            task = asyncio.create_task(
+                self.bus.call(
                     Message(
                         destination=PORTAL_DESTINATION,
                         path=handle,
@@ -542,8 +576,12 @@ class GlobalShortcutsPortal:
                         member="Close",
                     )
                 )
-            except Exception:
-                pass
+            )
+            try:
+                await asyncio.wait_for(task, _CLOSE_TIMEOUT_SECONDS)
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         for task in tuple(self._callback_tasks):
             task.cancel()
         if self._callback_tasks:
