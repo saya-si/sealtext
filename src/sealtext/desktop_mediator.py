@@ -109,9 +109,13 @@ class ComposerSupervisor:
             if session is None:
                 arguments.insert(0, "--copy")
             else:
+                anchor = session.anchor
                 arguments[:0] = [
                     "--stdout",
-                    f"--anchor={session.anchor.cli_value()}",
+                    (
+                        f"--anchor={anchor.x},{anchor.y},"
+                        f"{anchor.width},{anchor.height}"
+                    ),
                 ]
                 output = asyncio.subprocess.PIPE
 
