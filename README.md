@@ -119,6 +119,13 @@ sealtext use \
 
 `open` refuses interactive terminal disclosure unless `--allow-terminal` is also present. `seal` refuses echoed terminal input unless `--prompt` is requested.
 
+## Local keyring model
+
+Desktop interaction components share one [canonical OpenPGP certificate
+model](docs/keyring.md). It distinguishes public encryption recipients,
+configured secret signing identities, and configured secret decryption keys;
+UIDs remain labels while full primary fingerprints select authority.
+
 ## Offline Grist exports
 
 The [Grist row adapter](docs/grist.md) extracts six portable fields from
