@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 import unittest
 from contextlib import redirect_stderr
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sealtext import actions
 
@@ -16,9 +16,10 @@ class ActionLauncherTests(unittest.TestCase):
         self.assertIn("optional desktop dependencies", error.getvalue())
 
     def test_available_surface_receives_arguments(self) -> None:
+        run = Mock(return_value=7)
         with (
             patch.object(actions, "find_spec", return_value=object()),
-            patch("sealtext.ciphertext_actions.main", return_value=7) as run,
+            patch.object(actions, "_load_action_main", return_value=run),
         ):
             self.assertEqual(actions.main(["--example"]), 7)
         run.assert_called_once_with(["--example"])

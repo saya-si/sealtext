@@ -45,7 +45,7 @@ class SelectionDispatcherTests(unittest.TestCase):
 
     def _write_reader(self, *, sleep: float = 0.0) -> None:
         self.reader.write_text(
-            "#!/usr/bin/python3\n"
+            f"#!{sys.executable}\n"
             "import os,sys,time\n"
             f"time.sleep({sleep!r})\n"
             "path=os.environ.get('SELECTION_FILE')\n"
@@ -55,7 +55,7 @@ class SelectionDispatcherTests(unittest.TestCase):
 
     def _write_target(self, path: Path, label: str) -> None:
         path.write_text(
-            "#!/usr/bin/python3\n"
+            f"#!{sys.executable}\n"
             "import fcntl,json,os,pathlib,sys\n"
             "data=sys.stdin.buffer.read()\n"
             "try:\n"
@@ -167,7 +167,7 @@ class SelectionDispatcherTests(unittest.TestCase):
     def test_reader_descendants_are_drained_before_acceptance(self) -> None:
         pidfile = self.root / "reader-child.pid"
         self.reader.write_text(
-            "#!/usr/bin/python3\n"
+            f"#!{sys.executable}\n"
             "import pathlib,signal,subprocess,sys\n"
             "child=subprocess.Popen([sys.executable,'-c',"
             "'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)'],"
@@ -182,8 +182,15 @@ class SelectionDispatcherTests(unittest.TestCase):
         )
         self.assertTrue(pidfile.exists())
         child = int(pidfile.read_text())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child, 0)
+
+        def running(pid: int) -> bool:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+            except FileNotFoundError:
+                return False
+            return state not in {"Z", "X"}
+
+        self.assertFalse(running(child), "reader descendant survived group drain")
 
     def test_slow_reader_falls_back_to_blank_composer(self) -> None:
         self._write_reader(sleep=1.0)

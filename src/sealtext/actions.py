@@ -7,6 +7,12 @@ from collections.abc import Sequence
 from importlib.util import find_spec
 
 
+def _load_action_main():
+    from .ciphertext_actions import main as action_main
+
+    return action_main
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     if find_spec("PySide6") is None:
         print(
@@ -14,8 +20,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 3
-    from .ciphertext_actions import main as action_main
-
+    action_main = _load_action_main()
     return action_main(list(argv) if argv is not None else None)
 
 
