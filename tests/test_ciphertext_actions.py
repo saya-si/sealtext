@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -11,25 +12,24 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "adapters" / "desktop"))
 
 try:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEventLoop, QMimeData, QTimer
     from PySide6.QtTest import QSignalSpy, QTest
     from PySide6.QtWidgets import QApplication, QPushButton
-    import clipboard_recognizer as recognizer
+    from sealtext import ciphertext_actions as recognizer
 except ImportError:  # pragma: no cover - optional desktop dependency
     recognizer = None
 
 
 @unittest.skipIf(recognizer is None, "PySide6 is not installed")
-class ClipboardRecognizerTests(unittest.TestCase):
+class CiphertextActionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication(["sealtext-test", "-platform", "offscreen"])
         cls.app.setQuitOnLastWindowClosed(False)
-        cls.settings = recognizer.Settings("/bin/true", "gpg", None, 3.0)
+        cls.settings = recognizer.Settings("/bin/true", "gpg", None)
         cls.armor = (
             b"-----BEGIN PGP MESSAGE-----\n\n"
             b"hF4D0000000000000000AQdA\n"
@@ -97,12 +97,6 @@ class ClipboardRecognizerTests(unittest.TestCase):
             with self.subTest(invalid=invalid[:20]):
                 self.assertIsNone(recognizer.exact_ciphertext_candidate(invalid))
 
-    def test_mime_prefers_exact_utf8_bytes(self) -> None:
-        mime = QMimeData()
-        mime.setData("text/plain;charset=utf-8", self.armor)
-        mime.setText("normalized")
-        self.assertEqual(recognizer.clipboard_bytes(mime), self.armor)
-
     def _palette(self, *, match: bool, hidden: int = 0):
         metadata = {
             "ciphertext_sha256": "sha256:" + "0" * 64,
@@ -118,12 +112,80 @@ class ClipboardRecognizerTests(unittest.TestCase):
         }
         return recognizer.RecipientPalette(self.settings, self.armor, metadata)
 
+    def test_recognition_metadata_is_schema_checked(self) -> None:
+        valid = {
+            "ciphertext_sha256": "sha256:" + "a" * 64,
+            "hidden_recipient_count": 0,
+            "local_matches": [],
+        }
+        self.assertEqual(
+            recognizer.parse_recognition_metadata(json.dumps(valid).encode()),
+            valid,
+        )
+        invalid = (
+            b"[]",
+            json.dumps({**valid, "ciphertext_sha256": "bad"}).encode(),
+            json.dumps({**valid, "hidden_recipient_count": True}).encode(),
+            json.dumps({**valid, "local_matches": {}}).encode(),
+            json.dumps(
+                {
+                    **valid,
+                    "local_matches": [{"label": "x", "primary_fingerprint": 7}],
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    **valid,
+                    "local_matches": [
+                        {"label": "bad\nlabel", "primary_fingerprint": "A" * 40}
+                    ],
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    **valid,
+                    "local_matches": [
+                        {"label": "x", "primary_fingerprint": "a" * 40}
+                    ],
+                }
+            ).encode(),
+        )
+        for value in invalid:
+            with self.subTest(value=value[:60]):
+                self.assertIsNone(recognizer.parse_recognition_metadata(value))
+
     def test_recipient_match_enables_explicit_actions(self) -> None:
         palette = self._palette(match=True)
         buttons = {button.text(): button for button in palette.findChildren(QPushButton)}
         self.assertTrue(buttons["Inspect"].isEnabled())
         self.assertTrue(buttons["Reveal 10 s"].isEnabled())
+        self.assertFalse(buttons["Edit & reseal…"].isEnabled())
         self.assertTrue(buttons["Copy plaintext…"].isEnabled())
+        palette.close()
+
+    def test_configured_composer_enables_edit_and_reseal(self) -> None:
+        settings = recognizer.Settings("/bin/true", "gpg", None, "/bin/true")
+        metadata = {
+            "ciphertext_sha256": "sha256:" + "0" * 64,
+            "hidden_recipient_count": 0,
+            "local_matches": [
+                {"label": "Saya", "primary_fingerprint": "A" * 40}
+            ],
+        }
+        palette = recognizer.RecipientPalette(settings, self.armor, metadata)
+        buttons = {button.text(): button for button in palette.findChildren(QPushButton)}
+        self.assertTrue(buttons["Edit & reseal…"].isEnabled())
+        with patch.object(palette, "_start_program") as start:
+            palette._edit_opened("edited 🌐".encode())
+        start.assert_called_once_with(
+            "/bin/true",
+            "edited 🌐".encode(),
+            "--copy",
+            "--draft-stdin",
+            "--focus-loss",
+            "mask",
+            callback=palette._edit_finished,
+        )
         palette.close()
 
     def test_non_recipient_disables_plaintext_actions(self) -> None:
@@ -134,19 +196,20 @@ class ClipboardRecognizerTests(unittest.TestCase):
         self.assertFalse(buttons["Copy plaintext…"].isEnabled())
         palette.close()
 
+    def test_authenticated_empty_plaintext_is_valid(self) -> None:
+        self.assertEqual(recognizer.RecipientPalette._decode_plaintext(b""), "")
+        self.assertIsNone(recognizer.RecipientPalette._decode_plaintext(None))
+
     def test_hidden_recipient_allows_explicit_try_without_claiming_match(self) -> None:
         palette = self._palette(match=False, hidden=1)
         buttons = {button.text(): button for button in palette.findChildren(QPushButton)}
         self.assertTrue(buttons["Inspect"].isEnabled())
         palette.close()
 
-    def test_clipboard_check_only_recognizes_and_never_opens_automatically(self) -> None:
-        service = recognizer.ClipboardRecognizer(self.settings)
-        mime = QMimeData()
-        mime.setData("text/plain;charset=utf-8", self.armor)
+    def test_explicit_one_shot_recognizes_without_reading_clipboard(self) -> None:
         metadata = json.dumps(
             {
-                "ciphertext_sha256": "sha256:" + "1" * 64,
+                "ciphertext_sha256": "sha256:" + hashlib.sha256(self.armor).hexdigest(),
                 "hidden_recipient_count": 0,
                 "local_matches": [],
             }
@@ -163,49 +226,47 @@ class ClipboardRecognizerTests(unittest.TestCase):
                 self.callback(value)
 
         class FakeJob:
-            instances = []
+            instance = None
 
             def __init__(self, _settings, operation, ciphertext, *arguments, **_kwargs) -> None:
                 self.operation = operation
                 self.ciphertext = ciphertext
                 self.arguments = arguments
                 self.completed = FakeSignal()
-                self.cancelled = False
-                self.instances.append(self)
+                FakeJob.instance = self
 
             def start(self) -> None:
                 self.completed.emit(metadata)
 
-            def cancel(self) -> None:
-                self.cancelled = True
+        one = recognizer.OneShotRecognizer(self.settings, self.armor)
+        with patch.object(recognizer, "ProcessJob", FakeJob):
+            one.start()
+        self.assertEqual(FakeJob.instance.operation, "recognize")
+        self.assertEqual(FakeJob.instance.ciphertext, self.armor)
+        self.assertEqual(FakeJob.instance.arguments, ("--compact",))
+        self.assertIsNotNone(one.palette)
+        one.palette.close()
+        self.app.processEvents()
 
-        with patch.object(service.clipboard, "mimeData", return_value=mime), patch.object(
-            recognizer, "ProcessJob", FakeJob
-        ):
-            service.check_clipboard()
-            self.assertEqual(len(FakeJob.instances), 1)
-            self.assertEqual(FakeJob.instances[0].operation, "recognize")
-            self.assertEqual(FakeJob.instances[0].ciphertext, self.armor)
-            self.assertEqual(FakeJob.instances[0].arguments, ("--compact",))
-            self.assertIsNotNone(service.palette)
-            service.palette.close()
-        service.close()
+    def test_one_shot_refuses_metadata_for_another_ciphertext(self) -> None:
+        metadata = json.dumps(
+            {
+                "ciphertext_sha256": "sha256:" + "f" * 64,
+                "hidden_recipient_count": 0,
+                "local_matches": [],
+            }
+        ).encode()
 
-    def test_destroyed_old_palette_cannot_clear_replacement(self) -> None:
-        service = recognizer.ClipboardRecognizer(self.settings)
-        old = self._palette(match=False)
-        replacement = self._palette(match=True)
-        service.palette = replacement
-        service._palette_destroyed(old)
-        self.assertIs(service.palette, replacement)
-        old.close()
-        replacement.close()
-        service.close()
+        one = recognizer.OneShotRecognizer(self.settings, self.armor)
+        with patch.object(QApplication, "quit") as quit_:
+            one._recognized(metadata)
+        quit_.assert_called_once_with()
+        self.assertIsNone(one.palette)
 
     def test_palette_dismissal_waits_for_action_job_group_drain(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             executable, pidfile = self.descendant_script(directory, success=False)
-            settings = recognizer.Settings(str(executable), "gpg", None, 3.0)
+            settings = recognizer.Settings(str(executable), "gpg", None)
             metadata = {
                 "ciphertext_sha256": "sha256:" + "2" * 64,
                 "hidden_recipient_count": 0,
@@ -250,6 +311,34 @@ class ClipboardRecognizerTests(unittest.TestCase):
                 "palette was destroyed before its action group drained",
             )
 
+    def test_private_composer_runs_through_owned_worker_without_plaintext_argv(self) -> None:
+        job = recognizer.ProcessJob(
+            self.settings,
+            "program",
+            b"private draft",
+            "--copy",
+            "--draft-stdin",
+            timeout_ms=1000,
+            max_output=0,
+            program="/bin/true",
+        )
+        self.assertEqual(job._program, sys.executable)
+        self.assertEqual(
+            job._arguments,
+            [
+                "-P",
+                "-m",
+                "sealtext.worker",
+                "--program",
+                "/bin/true",
+                "--",
+                "--copy",
+                "--draft-stdin",
+            ],
+        )
+        self.assertNotIn("private draft", " ".join(job._arguments))
+        job.deleteLater()
+
     def test_worker_command_pins_the_reviewed_executable(self) -> None:
         program, arguments = recognizer._worker_command(
             self.settings, "recognize", "--compact"
@@ -282,7 +371,7 @@ class ClipboardRecognizerTests(unittest.TestCase):
     def test_timeout_terminates_term_resistant_descendant(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             executable, pidfile = self.descendant_script(directory, success=False)
-            settings = recognizer.Settings(str(executable), "gpg", None, 3.0)
+            settings = recognizer.Settings(str(executable), "gpg", None)
             job = recognizer.ProcessJob(
                 settings,
                 "recognize",
@@ -301,7 +390,7 @@ class ClipboardRecognizerTests(unittest.TestCase):
     def test_success_drains_lingering_descendant_before_emitting_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             executable, pidfile = self.descendant_script(directory, success=True)
-            settings = recognizer.Settings(str(executable), "gpg", None, 3.0)
+            settings = recognizer.Settings(str(executable), "gpg", None)
             job = recognizer.ProcessJob(
                 settings,
                 "recognize",
@@ -328,7 +417,7 @@ class ClipboardRecognizerTests(unittest.TestCase):
                 "sys.stdout.buffer.write(b'ok')\n"
             )
             executable.chmod(0o700)
-            settings = recognizer.Settings(str(executable), "gpg", None, 3.0)
+            settings = recognizer.Settings(str(executable), "gpg", None)
             loop = QEventLoop()
             timer_fired = []
             result = []
@@ -358,7 +447,7 @@ class ClipboardRecognizerTests(unittest.TestCase):
                 "sys.stdout.buffer.write(b'late')\n"
             )
             executable.chmod(0o700)
-            settings = recognizer.Settings(str(executable), "gpg", None, 3.0)
+            settings = recognizer.Settings(str(executable), "gpg", None)
             loop = QEventLoop()
             result = []
             job = recognizer.ProcessJob(

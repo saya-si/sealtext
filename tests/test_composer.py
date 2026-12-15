@@ -31,6 +31,29 @@ TARGET = "project:private-purpose"
 CHOICES = (Identity("A" * 40, "Same label"), Identity("B" * 40, "Same label"))
 
 
+class ComposerInputTests(unittest.TestCase):
+    class Stdin:
+        def __init__(self, data: bytes) -> None:
+            self.buffer = io.BytesIO(data)
+
+    def read(self, data: bytes):
+        with patch.object(composer.sys, "stdin", self.Stdin(data)):
+            return composer._read_initial_draft()
+
+    def test_initial_draft_preserves_exact_utf8(self) -> None:
+        data = BODY.encode("utf-8")
+        self.assertEqual(self.read(data), BODY)
+
+    def test_initial_draft_rejects_nul_invalid_utf8_and_oversize(self) -> None:
+        for data in (
+            b"a\x00b",
+            b"\xff",
+            b"x" * (composer.MAX_INITIAL_DRAFT + 1),
+        ):
+            with self.subTest(size=len(data)), self.assertRaises(ValueError):
+                self.read(data)
+
+
 @unittest.skipUnless(HAS_QT, "install the composer extra to run Qt tests")
 class ComposerTests(unittest.TestCase):
     @classmethod
@@ -175,6 +198,17 @@ class ComposerTests(unittest.TestCase):
                 self.assertEqual(dialog.ciphertext, b"")
                 self.assertEqual(dialog.body.text(), "")
                 self.assertEqual(self.clipboard.text(), "unchanged")
+
+    def test_initial_selection_enters_private_capture_without_clipboard(self):
+        dialog = Composer(CHOICES, CHOICES, initial_text=BODY)
+        dialog.show()
+        self.app.processEvents()
+        self.assertEqual(dialog.stage, "compose")
+        self.assertEqual(dialog.body.text(), BODY)
+        self.assertTrue(dialog.body.isVisible())
+        self.assertFalse(dialog.recipients.isVisible())
+        self.assertEqual(self.clipboard.text(), "unchanged")
+        dialog.reject()
 
     def test_capture_is_minimal_then_addressing_replaces_it(self):
         dialog = Composer(CHOICES, CHOICES)

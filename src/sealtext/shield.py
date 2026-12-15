@@ -53,6 +53,7 @@ class Composer(QDialog):
         copy: bool = False,
         focus_loss_policy: str = "mask",
         anchor: QRect | None = None,
+        initial_text: str = "",
     ) -> None:
         super().__init__()
         if focus_loss_policy not in _FOCUS_POLICIES:
@@ -248,6 +249,9 @@ class Composer(QDialog):
         self.body.submitRequested.connect(self._continue_to_address)
         self.body.detailsRequested.connect(self._continue_to_address)
         self._set_stage("compose")
+        if initial_text:
+            self.body.setText(initial_text)
+            QTimer.singleShot(0, self._resize_inline)
 
     def _mask_changed(self, checked: bool) -> None:
         if not self._paused:

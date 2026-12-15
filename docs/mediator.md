@@ -4,15 +4,19 @@
 standard XDG GlobalShortcuts portal. It does not require Fcitx or another input
 method framework.
 
-The first implementation deliberately has one return mode:
+The mediator is deliberately content-blind. Its configured command may be the
+private composer itself or a short-lived explicit dispatcher:
 
 ```text
 global shortcut
-    → thin private capture
-    → recipient/signing/context choice
-    → Sealtext ciphertext
-    → explicit ciphertext clipboard
+    → optional one-shot live-selection witness
+    → blank compose / selected-text compose / selected-ciphertext actions
+    → explicit user action
 ```
+
+The dispatcher is not a clipboard daemon. It runs only after activation and
+passes any witnessed selection directly to a private surface. The portable
+sealing return mode remains explicit ciphertext clipboard delivery.
 
 The target application never receives the private draft. Direct insertion into
 an originating field is not attempted without a backend that can retain and
@@ -57,7 +61,9 @@ A successful probe prints only versioned capability metadata:
 {"global_shortcuts":true,"version":2}
 ```
 
-Start the service with explicit custody paths. Actual startup registers the
+Start the service with explicit custody paths. `--composer` may name
+`sealtext-compose` directly or a reviewed `sealtext-dispatch` wrapper. Actual
+startup registers the
 host app ID `si.saya.Sealtext` through
 `org.freedesktop.host.portal.Registry` before calling GlobalShortcuts; the
 portal verifies that the matching desktop file exists. Sandboxed launchers,
@@ -136,9 +142,11 @@ context = InvocationContext.create(
 transaction = MediatedTransaction(context, ReturnMode.FCITX_COMMIT)
 ```
 
-The GlobalShortcuts service currently uses only the explicit
-`ciphertext-clipboard` path. The transaction model exists now so a later Fcitx
-or accessibility backend cannot bypass target revalidation.
+The mediator itself never sees selected text, plaintext or ciphertext. A
+configured dispatcher may witness one selection after activation, but direct
+replacement still requires an independent retained target. The transaction
+model exists so an AT-SPI, Fcitx or application-specific commit backend cannot
+bypass target revalidation.
 
 ## Wayland and Flow Worlds
 
@@ -155,9 +163,10 @@ to replace the standardized portal with a private global-key daemon.
 
 ## Boundaries
 
-- The portal and mediator never receive plaintext.
-- The shield remains the plaintext-custody process.
-- Version 1 copies only ciphertext.
+- The portal and mediator never receive selected text or plaintext.
+- A one-shot dispatcher may route selected bytes but never monitors clipboard history.
+- The shield and explicit ciphertext-action process are plaintext-custody surfaces.
+- The portable sealing return copies only ciphertext.
 - Clipboard managers and destination applications may persist ciphertext.
 - Portal availability and trigger assignment are desktop policy, not Sealtext
   authority.

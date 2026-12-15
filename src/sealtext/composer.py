@@ -11,6 +11,8 @@ from .core import PlatformError
 from .keyring import KeyringError, list_identities
 from .runtime import disable_core_dumps
 
+MAX_INITIAL_DRAFT = 64 * 1024
+
 
 def _anchor(value: str) -> tuple[int, int, int, int]:
     try:
@@ -20,6 +22,16 @@ def _anchor(value: str) -> tuple[int, int, int, int]:
     if len(parts) != 4 or parts[2] < 0 or parts[3] < 0:
         raise argparse.ArgumentTypeError("anchor must be X,Y,W,H with nonnegative size")
     return parts  # type: ignore[return-value]
+
+
+def _read_initial_draft() -> str:
+    data = sys.stdin.buffer.read(MAX_INITIAL_DRAFT + 1)
+    if len(data) > MAX_INITIAL_DRAFT or b"\x00" in data:
+        raise ValueError("initial draft is oversized or contains NUL")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("initial draft is not UTF-8") from exc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -35,6 +47,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("mask", "cancel", "ignore"),
         default="mask",
         help="standalone behavior when the shield loses activation (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--draft-stdin",
+        action="store_true",
+        help="read one bounded UTF-8 initial draft from standard input",
     )
     parser.add_argument(
         "--anchor",
@@ -71,6 +88,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("sealtext-compose: need an encryption certificate and a secret signing key", file=sys.stderr)
         return 3
 
+    try:
+        initial_text = _read_initial_draft() if args.draft_stdin else ""
+    except ValueError:
+        print("sealtext-compose: invalid initial draft", file=sys.stderr)
+        return 2
+
     app = QApplication.instance() or QApplication(["sealtext-compose"])
     app.setApplicationName("Sealtext Shield")
     app.setDesktopFileName("si.saya.Sealtext")
@@ -82,7 +105,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         copy=args.copy,
         focus_loss_policy=args.focus_loss,
         anchor=anchor,
+        initial_text=initial_text,
     )
+    del initial_text
     from .signal_relay import ShutdownSignalRelay
 
     with ShutdownSignalRelay(dialog.reject, parent=dialog):

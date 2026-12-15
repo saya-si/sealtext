@@ -68,7 +68,16 @@ sealtext-compose --copy
 ```
 
 The shield keeps unrelated clipboard data untouched unless the user chooses
-**Seal & copy** and sealing succeeds.
+**Seal & copy** and sealing succeeds. An explicit invocation adapter may prefill
+the capture stage without using the clipboard:
+
+```sh
+printf '%s' 'currently selected text' | sealtext-compose --draft-stdin --copy
+```
+
+`--draft-stdin` accepts one bounded UTF-8 draft after the composer establishes
+its memory-dump boundary. It does not imply that the source selection has been
+deleted or retained for later replacement.
 
 The surface accepts an advisory caret rectangle from an invocation adapter:
 
@@ -118,7 +127,7 @@ the original application.
 
 | Channel | Contract |
 |---|---|
-| stdin | Connect to the null device. The composer reads no request, selection, text or context from the caller. |
+| stdin | Connect to the null device by default. With explicit `--draft-stdin`, supply at most one bounded UTF-8 initial draft through an anonymous pipe or sealed memory file; never argv, environment variables, a plaintext temporary file or clipboard. |
 | stdout | Capture bytes until EOF. Success supplies exactly one complete ASCII-armored Sealtext message, preserving its line endings. There is no status prefix, JSON wrapper or extra newline. |
 | stderr | Diagnostics only. Never insert diagnostics into a target. |
 | Exit | 0 means success. 1 means cancellation, 2 means invalid invocation and 3 means unavailable keys, setup failure, sealing failure or timeout. Treat any nonzero or abnormal termination as failure. |
