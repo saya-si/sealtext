@@ -257,6 +257,44 @@ class DesktopMediatorTests(unittest.IsolatedAsyncioTestCase):
             await mediator.close()
             self.assertEqual(portal.closed_calls, 1)
 
+    async def test_hardening_follows_host_registration_and_precedes_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            composer = Path(directory) / "composer"
+            composer.write_text("#!/bin/sh\nexit 0\n")
+            composer.chmod(0o700)
+            mediator = DesktopMediator(
+                MediatorSettings(str(composer), None, "CTRL+E", "", None)
+            )
+            portal = FakePortal()
+            order: list[str] = []
+
+            async def connect(*_args, **_kwargs):
+                order.append("registered")
+                return portal
+
+            original_create = portal.create_session
+
+            async def create_session():
+                order.append("session")
+                return await original_create()
+
+            portal.create_session = create_session
+            with (
+                patch.object(
+                    desktop_mediator.GlobalShortcutsPortal,
+                    "connect",
+                    new=connect,
+                ),
+                patch.object(
+                    desktop_mediator,
+                    "disable_core_dumps",
+                    side_effect=lambda: order.append("hardened"),
+                ),
+            ):
+                await mediator.start()
+            self.assertEqual(order[:3], ["registered", "hardened", "session"])
+            await mediator.close()
+
     async def test_partial_startup_closes_portal_on_binding_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             composer = Path(directory) / "composer"
