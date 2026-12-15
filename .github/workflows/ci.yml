@@ -23,6 +23,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnupg
       - name: Install package
         run: python -m pip install .
+      - name: Install optional Qt composer for offscreen tests
+        if: matrix.python-version == '3.12'
+        run: |
+          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon0
+          python -m pip install '.[composer]'
+          python -c "from sealtext.shield import Composer"
       - name: Compile
         run: python -m compileall -q src tests
       - name: Test
@@ -56,6 +62,25 @@ jobs:
         working-directory: tests/interop
         run: npm ci --ignore-scripts && npm test
 
+  qt-6-6:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install oldest supported Qt composer runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gnupg libgl1 libegl1 libxkbcommon0 libglib2.0-0t64 libfontconfig1 libdbus-1-3
+          python -m pip install .
+          python -m pip install PySide6-Essentials==6.6.3
+          python -c "import PySide6; assert PySide6.__version__.startswith('6.6.')"
+      - name: Exercise composer, private input, and process ownership
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest tests.test_composer tests.test_shield_input tests.test_runtime -v
 
   desktop-qt6:
     runs-on: ubuntu-latest

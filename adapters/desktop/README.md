@@ -40,6 +40,24 @@ The executable and GnuPG home must be explicit absolute paths. The service
 retains only the last ciphertext digest and timestamp for duplicate suppression;
 it does not persist copied contents.
 
+Every recognition, inspection, or opening request runs through
+`sealtext.worker`. The worker creates a private POSIX session/process group,
+sets the Sealtext memory-dump boundary, and then `exec`s the pinned absolute CLI.
+The Qt service does not emit a result until the entire owned group is gone.
+Cancellation, replacement by a newer clipboard generation, output overflow,
+timeout, failure, and success therefore all terminate and reap GnuPG/pinentry
+descendants. The shared GnuPG agent remains outside the transaction group.
+
+The recognizer process itself establishes the same memory-dump boundary before
+it creates the clipboard observer or any transient plaintext surface. If that
+cannot be verified, startup fails closed.
+
+Dismissing or replacing a palette hides it immediately but does not destroy its
+job owner prematurely. Outstanding action jobs are cancelled, callbacks are
+suppressed, and the hidden palette is deleted only after every private process
+group reports drained completion. This prevents a closing UI object from
+orphaning GnuPG or pinentry descendants.
+
 ## Security limits
 
 - A clipboard watcher necessarily observes copied data. This implementation

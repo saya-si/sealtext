@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 import time
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QCursor
+from PySide6.QtGui import QCloseEvent, QCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -39,6 +40,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from sealtext.core import PlatformError
+from sealtext.runtime import disable_core_dumps
 
 MAX_CIPHERTEXT = 128 * 1024
 MAX_PLAINTEXT = 64 * 1024
@@ -88,20 +92,35 @@ def clipboard_bytes(mime: QMimeData) -> bytes | None:
     return None
 
 
-def _command(settings: Settings, operation: str, *arguments: str) -> list[str]:
-    command = [settings.sealtext_cli, "--gpg", settings.gpg_bin, operation]
-    command.extend(arguments)
+def _worker_command(
+    settings: Settings, operation: str, *arguments: str
+) -> tuple[str, list[str]]:
+    """Run the pinned CLI through Sealtext's private-session trampoline."""
+    cli_arguments = ["--gpg", settings.gpg_bin, operation, *arguments]
     if operation == "recognize" and settings.gpg_home:
-        command.extend(("--homedir", settings.gpg_home))
-    return command
+        cli_arguments.extend(("--homedir", settings.gpg_home))
+    return (
+        sys.executable,
+        [
+            "-P",
+            "-m",
+            "sealtext.worker",
+            "--program",
+            settings.sealtext_cli,
+            "--",
+            *cli_arguments,
+        ],
+    )
+
 
 
 class ProcessJob(QObject):
-    """One bounded Sealtext child whose stdout stays in memory.
+    """One bounded Sealtext transaction with an owned process group.
 
-    QProcess keeps GnuPG and pinentry waits off the Qt event thread, so reveal
-    expiry and sensitive-clipboard clearing remain live even when an operation
-    stalls. The caller supplies only ciphertext on stdin; stderr is discarded.
+    Qt remains responsive while the private-session worker runs the pinned CLI.
+    Cancellation, timeout, failure, and success all drain the whole owned group
+    before a result is emitted, so GnuPG or pinentry descendants cannot outlive
+    the job that authorized them.
     """
 
     completed = Signal(object)  # bytes on success, otherwise None
@@ -118,20 +137,25 @@ class ProcessJob(QObject):
     ) -> None:
         super().__init__(parent)
         self._settings = settings
-        self._command = _command(settings, operation, *arguments)
+        self._program, self._arguments = _worker_command(
+            settings, operation, *arguments
+        )
         self._ciphertext = ciphertext
         self._max_output = max_output
         self._output = bytearray()
         self._finished = False
         self._failed = False
+        self._terminating = False
+        self._process_group: int | None = None
+        self._pending_result: bytes | None = None
 
         self._process = QProcess(self)
         environment = QProcessEnvironment.systemEnvironment()
         if settings.gpg_home:
             environment.insert("GNUPGHOME", settings.gpg_home)
         self._process.setProcessEnvironment(environment)
-        self._process.setProgram(self._command[0])
-        self._process.setArguments(self._command[1:])
+        self._process.setProgram(self._program)
+        self._process.setArguments(self._arguments)
         self._process.setStandardErrorFile(os.devnull)
         self._process.started.connect(self._started)
         self._process.readyReadStandardOutput.connect(self._drain)
@@ -143,6 +167,16 @@ class ProcessJob(QObject):
         self._timer.setInterval(timeout_ms)
         self._timer.timeout.connect(self._timeout)
 
+        self._kill_timer = QTimer(self)
+        self._kill_timer.setSingleShot(True)
+        self._kill_timer.setInterval(350)
+        self._kill_timer.timeout.connect(self._force_kill)
+
+        self._drain_timer = QTimer(self)
+        self._drain_timer.setSingleShot(True)
+        self._drain_timer.setInterval(20)
+        self._drain_timer.timeout.connect(self._check_drained)
+
     def start(self) -> None:
         self._timer.start()
         self._process.start()
@@ -151,28 +185,87 @@ class ProcessJob(QObject):
         if self._finished:
             return
         self._failed = True
-        if self._process.state() != QProcess.ProcessState.NotRunning:
-            self._process.kill()
-        else:
-            self._complete(None)
+        self._begin_termination(None)
+
+    @staticmethod
+    def _group_exists(group: int) -> bool:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
 
     def _started(self) -> None:
-        self._process.write(self._ciphertext)
+        pid = int(self._process.processId())
+        self._process_group = pid if pid > 0 else None
+        written = self._process.write(self._ciphertext)
+        if written != len(self._ciphertext):
+            self._failed = True
+            self._begin_termination(None)
+            return
         self._process.closeWriteChannel()
 
     def _drain(self) -> None:
         self._output.extend(bytes(self._process.readAllStandardOutput()))
         if len(self._output) > self._max_output:
             self._failed = True
-            self._process.kill()
+            self._begin_termination(None)
 
     def _timeout(self) -> None:
         self._failed = True
-        self._process.kill()
+        self._begin_termination(None)
+
+    def _signal_owned(self, sig: signal.Signals) -> None:
+        group = self._process_group
+        if group is not None:
+            try:
+                os.killpg(group, sig)
+                return
+            except ProcessLookupError:
+                pass
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            if sig == signal.SIGKILL:
+                self._process.kill()
+            else:
+                self._process.terminate()
+
+    def _begin_termination(self, result: bytes | None) -> None:
+        if self._finished:
+            return
+        if self._failed:
+            result = None
+        self._pending_result = result
+        if not self._terminating:
+            self._terminating = True
+            self._timer.stop()
+            self._signal_owned(signal.SIGTERM)
+            self._kill_timer.start()
+        self._check_drained()
+
+    def _force_kill(self) -> None:
+        if self._finished:
+            return
+        self._signal_owned(signal.SIGKILL)
+        self._check_drained()
+
+    def _check_drained(self) -> None:
+        if self._finished:
+            return
+        group_alive = (
+            self._process_group is not None
+            and self._group_exists(self._process_group)
+        )
+        process_alive = self._process.state() != QProcess.ProcessState.NotRunning
+        if not group_alive and not process_alive:
+            self._complete(self._pending_result)
+            return
+        self._drain_timer.start()
 
     def _process_error(self, _error: QProcess.ProcessError) -> None:
-        if self._process.state() == QProcess.ProcessState.NotRunning:
-            self._complete(None)
+        self._failed = True
+        self._begin_termination(None)
 
     def _process_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
         self._drain()
@@ -182,16 +275,23 @@ class ProcessJob(QObject):
             and exit_code == 0
             and len(self._output) <= self._max_output
         )
-        self._complete(bytes(self._output) if success else None)
+        result = bytes(self._output) if success else None
+        # A successful CLI result still closes the complete transaction. Any
+        # lingering descendant is a leak, not part of the accepted result.
+        self._begin_termination(result)
 
     def _complete(self, result: bytes | None) -> None:
         if self._finished:
             return
         self._finished = True
         self._timer.stop()
+        self._kill_timer.stop()
+        self._drain_timer.stop()
         self._ciphertext = b""
+        self._output.clear()
         self.completed.emit(result)
         self.deleteLater()
+
 
 
 class TransientText(QDialog):
@@ -229,6 +329,7 @@ class RecipientPalette(QDialog):
         self.metadata = metadata
         self.children_: list[QWidget] = []
         self.jobs_: set[ProcessJob] = set()
+        self._closing = False
         self.setWindowTitle("Sealtext recognized")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -300,6 +401,10 @@ class RecipientPalette(QDialog):
         callback,
         timeout_ms: int = 20_000,
     ) -> None:
+        if self._closing:
+            return
+        # QApplication outlives a closing palette. The palette stays hidden but
+        # valid until every job reports that its whole process group is gone.
         job = ProcessJob(
             self.settings,
             operation,
@@ -307,16 +412,32 @@ class RecipientPalette(QDialog):
             *arguments,
             timeout_ms=timeout_ms,
             max_output=max_output,
-            parent=self,
+            parent=QApplication.instance(),
         )
         self.jobs_.add(job)
 
         def completed(result: bytes | None, *, current: ProcessJob = job) -> None:
             self.jobs_.discard(current)
-            callback(result)
+            if not self._closing:
+                callback(result)
+            if self._closing and not self.jobs_:
+                QTimer.singleShot(0, self.close)
 
         job.completed.connect(completed)
         job.start()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.jobs_:
+            event.ignore()
+            if not self._closing:
+                self._closing = True
+                self.hide()
+                for window in tuple(self.children_):
+                    window.close()
+                for job in tuple(self.jobs_):
+                    job.cancel()
+            return
+        super().closeEvent(event)
 
     def inspect(self) -> None:
         self._start(
@@ -524,6 +645,11 @@ def parse_args(argv: list[str] | None = None) -> Settings:
 
 def main(argv: list[str] | None = None) -> int:
     settings = parse_args(argv)
+    try:
+        disable_core_dumps()
+    except PlatformError:
+        print("sealtext-recognizer: could not harden the local process", file=sys.stderr)
+        return 3
     app = QApplication(["sealtext-clipboard-recognizer"])
     app.setApplicationName("Sealtext clipboard recognizer")
     app.setQuitOnLastWindowClosed(False)

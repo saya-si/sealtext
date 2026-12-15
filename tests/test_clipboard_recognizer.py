@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ sys.path.insert(0, str(ROOT / "adapters" / "desktop"))
 try:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEventLoop, QMimeData, QTimer
+    from PySide6.QtTest import QSignalSpy, QTest
     from PySide6.QtWidgets import QApplication, QPushButton
     import clipboard_recognizer as recognizer
 except ImportError:  # pragma: no cover - optional desktop dependency
@@ -33,6 +36,48 @@ class ClipboardRecognizerTests(unittest.TestCase):
             b"=AAAA\n"
             b"-----END PGP MESSAGE-----\n"
         )
+
+    @staticmethod
+    def process_running(pid: int) -> bool:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+        except FileNotFoundError:
+            return False
+        return state not in {"Z", "X"}
+
+    def run_job(self, job, *, deadline_ms: int = 4_000):
+        loop = QEventLoop()
+        result = []
+        job.completed.connect(lambda value: (result.append(value), loop.quit()))
+        job.start()
+        QTimer.singleShot(deadline_ms, loop.quit)
+        loop.exec()
+        self.assertEqual(len(result), 1, "ProcessJob did not reach a drained completion")
+        return result[0]
+
+    def descendant_script(self, directory: str, *, success: bool) -> tuple[Path, Path]:
+        pidfile = Path(directory, "descendant.pid")
+        executable = Path(directory, "sealtext-fixture")
+        tail = "sys.stdout.buffer.write(b'ok')" if success else "time.sleep(30)"
+        source = "\n".join(
+            [
+                "#!/usr/bin/python3",
+                "import pathlib,signal,subprocess,sys,time",
+                (
+                    "child=subprocess.Popen([sys.executable,'-c',"
+                    "'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                    "time.sleep(30)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,"
+                    "stderr=subprocess.DEVNULL)"
+                ),
+                f"pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))",
+                "sys.stdin.buffer.read()",
+                tail,
+                "",
+            ]
+        )
+        executable.write_text(source)
+        executable.chmod(0o700)
+        return executable, pidfile
 
     def test_exact_prefilter_does_not_strip_or_accept_carrier_text(self) -> None:
         self.assertEqual(recognizer.exact_ciphertext_candidate(self.armor), self.armor)
@@ -156,6 +201,121 @@ class ClipboardRecognizerTests(unittest.TestCase):
         old.close()
         replacement.close()
         service.close()
+
+    def test_palette_dismissal_waits_for_action_job_group_drain(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            executable, pidfile = self.descendant_script(directory, success=False)
+            settings = recognizer.Settings(str(executable), "gpg", None, 3.0)
+            metadata = {
+                "ciphertext_sha256": "sha256:" + "2" * 64,
+                "hidden_recipient_count": 0,
+                "local_matches": [
+                    {
+                        "label": "Saya Test <saya@example.invalid>",
+                        "primary_fingerprint": "A" * 40,
+                    }
+                ],
+            }
+            palette = recognizer.RecipientPalette(settings, self.armor, metadata)
+            destroyed = QSignalSpy(palette.destroyed)
+            callbacks = []
+            palette.show()
+            palette._start(
+                "inspect",
+                "--compact",
+                max_output=16,
+                callback=callbacks.append,
+            )
+            for _ in range(300):
+                if pidfile.exists():
+                    break
+                QTest.qWait(10)
+            self.assertTrue(pidfile.exists())
+            descendant = int(pidfile.read_text())
+
+            palette.close()
+            self.app.processEvents()
+            self.assertFalse(palette.isVisible())
+            self.assertTrue(palette._closing)
+            self.assertEqual(destroyed.count(), 0)
+
+            for _ in range(400):
+                if destroyed.count():
+                    break
+                QTest.qWait(10)
+            self.assertEqual(destroyed.count(), 1)
+            self.assertEqual(callbacks, [])
+            self.assertFalse(
+                self.process_running(descendant),
+                "palette was destroyed before its action group drained",
+            )
+
+    def test_worker_command_pins_the_reviewed_executable(self) -> None:
+        program, arguments = recognizer._worker_command(
+            self.settings, "recognize", "--compact"
+        )
+        self.assertEqual(program, sys.executable)
+        self.assertEqual(
+            arguments,
+            [
+                "-P", "-m", "sealtext.worker", "--program", "/bin/true", "--",
+                "--gpg", "gpg", "recognize", "--compact",
+            ],
+        )
+
+    def test_recognizer_fails_closed_when_memory_hardening_fails(self) -> None:
+        error = io.StringIO()
+        with (
+            patch.object(
+                recognizer,
+                "disable_core_dumps",
+                side_effect=recognizer.PlatformError("private path"),
+            ),
+            redirect_stderr(error),
+        ):
+            self.assertEqual(
+                recognizer.main(["--sealtext-cli", "/bin/true"]),
+                3,
+            )
+        self.assertNotIn("private path", error.getvalue())
+
+    def test_timeout_terminates_term_resistant_descendant(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            executable, pidfile = self.descendant_script(directory, success=False)
+            settings = recognizer.Settings(str(executable), "gpg", None, 3.0)
+            job = recognizer.ProcessJob(
+                settings,
+                "recognize",
+                b"ciphertext",
+                timeout_ms=500,
+                max_output=16,
+            )
+            self.assertIsNone(self.run_job(job))
+            self.assertTrue(pidfile.exists())
+            descendant = int(pidfile.read_text())
+            self.assertFalse(
+                self.process_running(descendant),
+                "owned descendant survived timeout",
+            )
+
+    def test_success_drains_lingering_descendant_before_emitting_result(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            executable, pidfile = self.descendant_script(directory, success=True)
+            settings = recognizer.Settings(str(executable), "gpg", None, 3.0)
+            job = recognizer.ProcessJob(
+                settings,
+                "recognize",
+                b"ciphertext",
+                timeout_ms=1_000,
+                max_output=16,
+            )
+            self.assertEqual(self.run_job(job), b"ok")
+            self.assertTrue(pidfile.exists())
+            descendant = int(pidfile.read_text())
+            self.assertFalse(
+                self.process_running(descendant),
+                "owned descendant survived successful job",
+            )
 
     def test_qprocess_job_keeps_event_loop_responsive(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
