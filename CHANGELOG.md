@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Added one canonical offline OpenPGP certificate/key-material model for recipient selection, signer selection, and copied-ciphertext recipient recognition.
+- Added an optional IME-independent Qt 6 shield: a two-stage thin private draft followed by recipient/signing/context choice, bounded focus-loss policies, advisory anchoring, local key selection, and piped context input for `sealtext seal`.
+- Bound each shielded sealing transaction to a private POSIX process group, disabled process-memory dumps, and drain all owned descendants on cancellation and success.
 
 - Specified the Sealtext 1 packet profile, canonical fields, extensions and version handling.
 - Enforced primary fingerprints when sealing and reported visible recipient discrepancies on inspection and release.

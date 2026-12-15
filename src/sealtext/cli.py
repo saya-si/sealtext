@@ -21,11 +21,13 @@ from .core import (
     open_body,
 )
 from .gpg import CryptoError, VerificationError, decrypt_and_verify, seal_to_stream
+from .runtime import disable_core_dumps
 
 EXIT_CRYPTO = 3
 EXIT_VERIFICATION = 4
 EXIT_POLICY = 5
 EXIT_PLATFORM = 6
+
 
 
 def _add_expectations(parser: argparse.ArgumentParser) -> None:
@@ -69,11 +71,15 @@ def _parser() -> argparse.ArgumentParser:
     seal.add_argument(
         "-s", "--signer", required=True, help="full issuer primary-key fingerprint"
     )
-    seal.add_argument("--kind", default="text", help="signed semantic kind token")
+    seal.add_argument("--kind", help="signed semantic kind token (default: text)")
     seal.add_argument(
         "--target",
-        default="unspecified",
-        help="signed use/storage context; adapters can enforce this before release",
+        help="signed use/storage context (default: unspecified)",
+    )
+    seal.add_argument(
+        "--context-stdin",
+        action="store_true",
+        help="read kind and target as two LF-terminated UTF-8 lines before the body",
     )
     seal.add_argument("--object-id", help="stable absolute URI; defaults to a UUID URN")
     seal.add_argument("--object-version", default="1", help="positive decimal object version")
@@ -135,11 +141,27 @@ def _expectations(args: argparse.Namespace) -> dict[str, str | None]:
 
 
 def _run_seal(args: argparse.Namespace) -> int:
+    if not args.prompt and sys.stdin.isatty():
+        raise PolicyError(
+            "refusing echoed interactive plaintext; pipe/redirect UTF-8 text or use --prompt"
+        )
+    if args.context_stdin:
+        if args.prompt or args.kind is not None or args.target is not None:
+            raise PolicyError("--context-stdin cannot be combined with --prompt, --kind or --target")
+        # Keep the composer's private context out of process arguments as well.
+        lines = [sys.stdin.buffer.readline(16384 + 1) for _ in range(2)]
+        if any(not line.endswith(b"\n") for line in lines):
+            raise FormatError("expected two complete context lines")
+        try:
+            args.kind, args.target = (line[:-1].decode("utf-8") for line in lines)
+        except UnicodeDecodeError as exc:
+            raise FormatError("context must be valid UTF-8") from exc
+
     headers = build_headers(
         issuer_fingerprint=args.signer,
         recipient_fingerprints=args.recipient,
-        kind=args.kind,
-        target=args.target,
+        kind="text" if args.kind is None else args.kind,
+        target="unspecified" if args.target is None else args.target,
         object_id=args.object_id,
         version=args.object_version,
         supersedes=args.supersedes,
@@ -150,10 +172,6 @@ def _run_seal(args: argparse.Namespace) -> int:
             getpass.getpass("Plaintext: ").encode("utf-8")
         )
     else:
-        if sys.stdin.isatty():
-            raise PolicyError(
-                "refusing echoed interactive plaintext; pipe/redirect UTF-8 text or use --prompt"
-            )
         body = sys.stdin.buffer
 
     seal_to_stream(
@@ -235,6 +253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        disable_core_dumps()
         if args.command_name == "seal":
             return _run_seal(args)
         if args.command_name == "inspect":
