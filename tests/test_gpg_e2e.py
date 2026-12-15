@@ -192,6 +192,20 @@ class GpgEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(metadata["body_bytes"], len(body))
 
+    def test_private_context_stream_rejects_bad_framing_and_conflicting_options(self) -> None:
+        args = ["seal", "--signer", self.alice_fpr, "--recipient", self.bob_fpr, "--context-stdin"]
+        for data in (
+            b"note\nmissing LF", b"note\n\xff\nbody", b"note\r\ntarget\nbody",
+            b"note\n\nbody", b"note\n" + b"x" * 16385 + b"\nbody",
+        ):
+            result = self._cli(self.alice_home, args, data)
+            self.assertEqual(result.returncode, 4)
+            self.assertEqual(result.stdout, b"")
+        for other in (["--prompt"], ["--kind", "note"], ["--target", "project"]):
+            result = self._cli(self.alice_home, args + other, b"note\ntarget\nbody")
+            self.assertEqual(result.returncode, 5)
+            self.assertEqual(result.stdout, b"")
+
     def test_partial_packets_and_crlf_armor_without_crc(self) -> None:
         # Force streaming packet lengths and split a UTF-8 character at the 64 KiB boundary.
         body = b"x" * 65535 + "🌐\r\nend".encode()
