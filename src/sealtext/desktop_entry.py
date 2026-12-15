@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .core import PolicyError
 
-APPLICATION_ID = "si.saya.sealtext"
+APPLICATION_ID = "si.saya.Sealtext"
 FILE_NAME = APPLICATION_ID + ".desktop"
 _MANAGED_MARKER = "X-Sealtext-Managed=true"
 
