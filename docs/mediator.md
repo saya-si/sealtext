@@ -4,21 +4,22 @@
 standard XDG GlobalShortcuts portal. It does not require Fcitx or another input
 method framework.
 
-The first implementation deliberately has one return mode:
+The portable return mode is explicit ciphertext clipboard delivery. An optional
+Fcitx5 backend adds a stricter direct-return mode:
 
 ```text
 global shortcut
+    → retain one exact Fcitx input context
     → thin private capture
     → recipient/signing/context choice
-    → Sealtext ciphertext
-    → explicit ciphertext clipboard
+    → validate complete Sealtext ciphertext
+    → revalidate and commit once to that same context
 ```
 
-The target application never receives the private draft. Direct insertion into
-an originating field is not attempted without a backend that can retain and
-revalidate that exact context. Fcitx may later provide the strongest such
-backend; accessibility insertion is a separate, weaker backend. Simulated
-typing into whichever window happens to be focused is not a fallback.
+The target application never receives the private draft. When no eligible
+broker exists, the mediator launches the same shield in `--copy` mode. It never
+simulates typing into whichever window happens to be focused. Accessibility
+insertion remains a separate, weaker future backend.
 
 ## Install and run
 
@@ -68,7 +69,8 @@ registration:
 sealtext-mediator \
   --composer /absolute/venv/bin/sealtext-compose \
   --gpg-home /absolute/gnupg/home \
-  --preferred-trigger CTRL+E
+  --preferred-trigger CTRL+E \
+  --fcitx-broker "$XDG_RUNTIME_DIR/sealtext/fcitx-return.sock"
 ```
 
 `CTRL+E` is a preference, not an unconditional key grab. The portal may present
@@ -101,8 +103,11 @@ bounded number of early responses, avoiding that race. Request timeouts attempt
 `org.freedesktop.portal.Request.Close`.
 
 The service treats backend diagnostics as private and emits only a generic
-startup failure. The mediator establishes the Sealtext process-memory-dump
-boundary before connecting to the session bus.
+startup failure. For an unsandboxed host, the portal must inspect the process
+during Registry registration. The mediator therefore registers first and then
+immediately establishes the Sealtext process-memory-dump boundary before
+session creation, shortcut binding, or any activation. Read-only `--probe`
+hardens before contacting the portal because it performs no host registration.
 
 ## Transaction semantics
 
@@ -136,9 +141,16 @@ context = InvocationContext.create(
 transaction = MediatedTransaction(context, ReturnMode.FCITX_COMMIT)
 ```
 
-The GlobalShortcuts service currently uses only the explicit
-`ciphertext-clipboard` path. The transaction model exists now so a later Fcitx
-or accessibility backend cannot bypass target revalidation.
+The GlobalShortcuts service first attempts the optional Fcitx broker. `BEGIN`
+returns only an advisory caret rectangle and a connection-bound capability for
+one retained context. The shield returns exactly one ciphertext to the
+mediator, which parses the complete OpenPGP envelope before `COMMIT`. The Fcitx
+addon independently revalidates context identity, focus history, capabilities,
+and surrounding state, then calls `commitString()` once or refuses. If `BEGIN`
+is unavailable, the mediator uses the explicit `ciphertext-clipboard` path.
+
+See the [Fcitx precision-return specification and build
+instructions](../adapters/fcitx5-return/README.md).
 
 ## Wayland and Flow Worlds
 
@@ -157,7 +169,8 @@ to replace the standardized portal with a private global-key daemon.
 
 - The portal and mediator never receive plaintext.
 - The shield remains the plaintext-custody process.
-- Version 1 copies only ciphertext.
+- Both return modes carry ciphertext only.
+- The Fcitx socket is private, same-UID, one-transaction, and connection-bound.
 - Clipboard managers and destination applications may persist ciphertext.
 - Portal availability and trigger assignment are desktop policy, not Sealtext
   authority.

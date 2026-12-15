@@ -7,7 +7,7 @@ import os
 import sys
 from collections.abc import Sequence
 
-from .core import PlatformError
+from .core import FormatError, PlatformError, normalize_fingerprint
 from .keyring import KeyringError, list_identities
 from .runtime import disable_core_dumps
 
@@ -35,6 +35,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("mask", "cancel", "ignore"),
         default="mask",
         help="standalone behavior when the shield loses activation (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--recipient",
+        action="append",
+        default=[],
+        metavar="PRIMARY_FINGERPRINT",
+        help="preselect an exact local recipient certificate for visible review",
     )
     parser.add_argument(
         "--anchor",
@@ -70,6 +77,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not recipients or not signers:
         print("sealtext-compose: need an encryption certificate and a secret signing key", file=sys.stderr)
         return 3
+    try:
+        requested = tuple(dict.fromkeys(normalize_fingerprint(value) for value in args.recipient))
+    except FormatError:
+        print("sealtext-compose: invalid recipient fingerprint", file=sys.stderr)
+        return 2
+    available = {identity.fingerprint for identity in recipients}
+    if any(fingerprint not in available for fingerprint in requested):
+        print("sealtext-compose: requested recipient is unavailable", file=sys.stderr)
+        return 3
 
     app = QApplication.instance() or QApplication(["sealtext-compose"])
     app.setApplicationName("Sealtext Shield")
@@ -82,6 +98,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         copy=args.copy,
         focus_loss_policy=args.focus_loss,
         anchor=anchor,
+        preselected_recipients=requested,
     )
     from .signal_relay import ShutdownSignalRelay
 

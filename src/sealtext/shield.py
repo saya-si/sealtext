@@ -53,6 +53,7 @@ class Composer(QDialog):
         copy: bool = False,
         focus_loss_policy: str = "mask",
         anchor: QRect | None = None,
+        preselected_recipients: tuple[str, ...] = (),
     ) -> None:
         super().__init__()
         if focus_loss_policy not in _FOCUS_POLICIES:
@@ -60,6 +61,11 @@ class Composer(QDialog):
         self.copy = copy
         self.focus_loss_policy = focus_loss_policy
         self.anchor = anchor
+        available_recipients = {identity.fingerprint for identity in recipients}
+        self._preselected_recipients = frozenset(preselected_recipients)
+        if not self._preselected_recipients <= available_recipients:
+            raise ValueError("preselected recipient is unavailable")
+        self._preset_applied = False
         self.stage = "compose"
         self.ciphertext = b""
         self.exit_code = 1
@@ -276,6 +282,14 @@ class Composer(QDialog):
             self.primary.hide()
             QTimer.singleShot(0, self.body.setFocus)
         else:
+            if not self._preset_applied:
+                self._preset_applied = True
+                for index in range(self.recipients.count()):
+                    item = self.recipients.item(index)
+                    item.setSelected(
+                        item.data(Qt.ItemDataRole.UserRole)
+                        in self._preselected_recipients
+                    )
             self.status.show()
             self.cancel.show()
             self.primary.show()

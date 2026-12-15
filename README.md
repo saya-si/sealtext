@@ -145,8 +145,12 @@ sealtext-compose --stdout > note.seal
 ```
 
 Enter inserts a line break. In the capture stage Ctrl+Enter advances to
-recipient choice; in the addressing stage it seals. Escape cancels. Use `sealtext-compose --copy` for explicit ciphertext-only
-clipboard delivery. An invocation adapter may supply an advisory caret
+recipient choice; in the addressing stage it seals. Escape cancels. A trusted
+adapter may repeat `--recipient PRIMARY_FINGERPRINT` to preselect an exact
+local certificate; the audience becomes active and visible only when the draft
+enters the addressing stage, and the user may change it before sealing. Use
+`sealtext-compose --copy` for explicit ciphertext-only clipboard delivery. An
+invocation adapter may supply an advisory caret
 rectangle with `--anchor X,Y,W,H`. On ordinary native Wayland, the compositor
 may ignore top-level positioning, so precise anchoring and ciphertext return
 are separate adapter responsibilities. The
@@ -165,10 +169,11 @@ UIDs remain labels while full primary fingerprints select authority.
 
 The optional [desktop mediator](docs/mediator.md) registers **Shielded Compose**
 through the XDG GlobalShortcuts portal. It launches the same two-stage private
-shield without requiring Fcitx and initially returns only through explicit
-ciphertext clipboard delivery. A pure transaction model already defines the
-stricter context revalidation required by later Fcitx or accessibility insertion
-backends.
+shield without requiring Fcitx. Its portable fallback explicitly copies only
+ciphertext. When the optional [Fcitx5 precision return
+backend](adapters/fcitx5-return/README.md) retains an exact input context, the
+mediator requests ciphertext on stdout, validates the complete envelope, and
+returns it through that same context without touching the clipboard.
 
 ```sh
 python3 -m pip install '.[mediator]'
@@ -177,7 +182,8 @@ sealtext-mediator --install-desktop-entry
 sealtext-mediator \
   --composer /absolute/venv/bin/sealtext-compose \
   --gpg-home /absolute/gnupg/home \
-  --preferred-trigger CTRL+E
+  --preferred-trigger CTRL+E \
+  --fcitx-broker "$XDG_RUNTIME_DIR/sealtext/fcitx-return.sock"
 ```
 
 ## Offline Grist exports
@@ -271,7 +277,7 @@ dependencies only.
 ## Roadmap
 
 - add rekey/grant with explicit provenance and supersession;
-- build an Fcitx5 adapter for selection replacement, transient reveal, and direct commit;
+- broaden the optional Fcitx precision-return backend across native Wayland, GTK, and browser frontends;
 - define a capability-only local broker protocol;
 - extend storage adapters without making storage cryptographically trusted;
 - perform clean-machine key recovery and independent security review.

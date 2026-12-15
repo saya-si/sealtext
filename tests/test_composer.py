@@ -176,6 +176,35 @@ class ComposerTests(unittest.TestCase):
                 self.assertEqual(dialog.body.text(), "")
                 self.assertEqual(self.clipboard.text(), "unchanged")
 
+    def test_direct_constructor_rejects_unknown_recipient_preset(self):
+        with self.assertRaises(ValueError):
+            Composer(
+                CHOICES,
+                (CHOICES[0],),
+                preselected_recipients=("C" * 40,),
+            )
+
+    def test_recipient_preset_is_hidden_during_capture_and_visible_for_review(self):
+        dialog = Composer(
+            CHOICES,
+            (CHOICES[0],),
+            preselected_recipients=(CHOICES[1].fingerprint,),
+        )
+        self.compose(dialog)
+        self.assertFalse(dialog.recipients.isVisible())
+        self.assertEqual(dialog.recipients.selectedItems(), [])
+        QTest.keyClick(dialog.body, Qt.Key_Return, Qt.ControlModifier)
+        self.app.processEvents()
+        self.assertEqual(dialog.stage, "address")
+        self.assertTrue(dialog.recipients.isVisible())
+        self.assertEqual(
+            [item.data(Qt.ItemDataRole.UserRole) for item in dialog.recipients.selectedItems()],
+            [CHOICES[1].fingerprint],
+        )
+        self.assertEqual(dialog.count.text(), "Recipients · 1 selected")
+        self.assertTrue(dialog.primary.isEnabled())
+        dialog.reject()
+
     def test_capture_is_minimal_then_addressing_replaces_it(self):
         dialog = Composer(CHOICES, CHOICES)
         self.compose(dialog)
@@ -331,6 +360,20 @@ class ComposerTests(unittest.TestCase):
                 break
             QTest.qWait(10)
         self.assertFalse(running(descendant), "owned descendant survived shield cancellation")
+
+    def test_invalid_or_unavailable_recipient_preset_fails_before_ui(self):
+        for value, expected in (("not-a-fingerprint", 2), ("C" * 40, 3)):
+            with self.subTest(value=value):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    patch.object(composer, "disable_core_dumps"),
+                    patch.object(composer, "list_identities", return_value=(CHOICES, (CHOICES[0],))),
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    self.assertEqual(composer.main(["--recipient", value]), expected)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("recipient", err.getvalue())
 
     def test_unavailable_keyring(self):
         out, err = io.StringIO(), io.StringIO()

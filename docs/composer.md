@@ -60,6 +60,22 @@ sealtext-compose --stdout > note.seal
 ```
 
 `--stdout` is the default and returns exactly one complete armored object.
+A trusted invocation adapter may preselect one or more exact local primary
+fingerprints:
+
+```sh
+sealtext-compose \
+  --recipient ALICE_PRIMARY_FINGERPRINT \
+  --recipient BOB_PRIMARY_FINGERPRINT \
+  --stdout
+```
+
+Preselection does not occupy or alter the private capture stage. The recipient
+set becomes active only after Ctrl+Enter moves the draft into addressing, where
+all selected identities and full fingerprints are visible and reversible.
+Unknown, malformed, expired, revoked, or unavailable recipients fail before the
+shield opens.
+
 For a desktop without a direct return adapter, explicit ciphertext-only
 clipboard delivery is available:
 

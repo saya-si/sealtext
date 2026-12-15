@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added an optional Fcitx5 precision-return broker and mediator client: retain one exact input context, position the generic shield at its caret, validate one ciphertext, revalidate the context, and commit once without modifying the clipboard; absent or stale contexts fail closed to the existing ciphertext-copy fallback.
+- Added explicit recipient presets for trusted composer adapters. Presets remain inactive and invisible during private capture, then become visible and reversible only in the addressing stage.
+
 - Added an IME-independent XDG GlobalShortcuts mediator, a race-safe portal request provider, explicit host-app Registry/desktop-entry lifecycle, and a desktop-neutral transaction/context-revalidation model; the first return backend copies ciphertext only.
 
 - Added one canonical offline OpenPGP certificate/key-material model for recipient selection, signer selection, and copied-ciphertext recipient recognition.
