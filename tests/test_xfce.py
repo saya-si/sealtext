@@ -29,3 +29,18 @@ class XfceTests(unittest.TestCase):
             self.assertEqual(xfce.main(["copied"]), 3)
             read.assert_called_once_with("/usr/bin/xclip", "-selection", "clipboard", "-out", timeout=2)
             launch.assert_not_called()
+
+    def test_clipboard_routes_through_private_dispatcher(self):
+        with (
+            patch.object(xfce, "disable_core_dumps"),
+            patch.object(xfce.selection_dispatcher, "main", return_value=7) as dispatch,
+        ):
+            self.assertEqual(xfce.main(["clipboard"]), 7)
+        dispatch.assert_called_once_with([
+            "--composer", xfce.COMPOSER,
+            "--actions", xfce.ACTIONS,
+            "--sealtext-cli", xfce.CLI,
+            "--gpg", xfce.GPG,
+            "--copy",
+            "--selection-reader", str(xfce.BIN / "sealtext-clipboard-read"),
+        ])

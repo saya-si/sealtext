@@ -132,6 +132,10 @@ printed bare `sealtext-xfce` executable. Manually assigned keys stay yours.
 * Run `sealtext-xfce compose` for blank Shielded Compose. Keep the surface
   open until paste. Only ciphertext goes to the clipboard during composition.
   Explicit plaintext copy in the actions palette has separate exposure risks.
+* `sealtext-xfce clipboard` is the explicit one-shot clipboard-source action.
+  It is appropriate for a separate `Ctrl+Alt+E` binding: ordinary clipboard text
+  enters the private shield and exact ciphertext opens the action palette. It
+  installs no clipboard watcher and does not itself disclose plaintext.
 
 Log out and back in. Repeat doctor and custody checks, invoke the persisted
 shortcut and verify menu actions. No Sealtext daemon needs reconstitution.

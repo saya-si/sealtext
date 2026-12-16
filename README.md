@@ -39,7 +39,7 @@ The command-line core establishes the cryptographic semantics. Desktop adapters 
 - **carry / forward** — move the exact ciphertext without decrypting it;
 - **grant / rekey** — decrypt locally and create a new signed object for a changed recipient set.
 
-The optional [explicit Ctrl+E dispatcher](docs/selection-dispatch.md) reads one live selection only after invocation and does not monitor clipboard history. This alpha returns ciphertext through an explicit clipboard action; direct input-context return is withheld pending an authenticated capability boundary. The portable core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
+The optional [explicit Ctrl+E dispatcher](docs/selection-dispatch.md) reads one live selection only after invocation and does not monitor clipboard history. A separate one-shot clipboard source can be bound to `Ctrl+Alt+E`: ordinary clipboard text becomes a private draft, while one exact Sealtext object opens explicit actions. Neither path installs a clipboard monitor. This alpha returns ciphertext through an explicit clipboard action; direct input-context return is withheld pending an authenticated capability boundary. The portable core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
 
 ## Two different authority classes
 
