@@ -4,9 +4,11 @@ import base64
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -213,6 +215,102 @@ class SelectionDispatcherTests(unittest.TestCase):
             return state not in {"Z", "X"}
 
         self.assertFalse(running(child), "reader descendant survived group drain")
+
+    def test_dispatcher_termination_drains_separate_provider_session(self) -> None:
+        pidfile = self.root / "provider-processes.txt"
+        self.reader.write_text(
+            f"#!{sys.executable}\n"
+            "import os,pathlib,signal,subprocess,sys,time\n"
+            "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+            "child=subprocess.Popen([sys.executable,'-c',"
+            "'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)'],"
+            "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+            f"pathlib.Path({str(pidfile)!r}).write_text(f'{{os.getpid()}} {{child.pid}}')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(30)\n"
+        )
+        self.reader.chmod(0o700)
+        environment = os.environ.copy()
+        environment.update(
+            PYTHONPATH=str(ROOT / "src"),
+            DISPATCH_RECORD=str(self.record),
+        )
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "sealtext.selection_dispatcher",
+                "--composer",
+                str(self.composer),
+                "--actions",
+                str(self.actions),
+                "--sealtext-cli",
+                "/bin/true",
+                "--selection-reader",
+                str(self.reader),
+                "--selection-timeout",
+                "5",
+                "--copy",
+            ],
+            cwd=ROOT,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            for _ in range(300):
+                if pidfile.exists():
+                    break
+                if process.poll() is not None:
+                    break
+                time.sleep(0.01)
+            if not pidfile.exists():
+                diagnostics = (
+                    process.stderr.read().decode(errors="replace")
+                    if process.stderr is not None
+                    else ""
+                )
+                self.fail(f"selection provider did not start: {diagnostics}")
+            provider, child = map(int, pidfile.read_text().split())
+            self.assertTrue(self._running(provider))
+            os.killpg(process.pid, signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=3), 130)
+            for _ in range(100):
+                if not self._running(provider) and not self._running(child):
+                    break
+                time.sleep(0.01)
+            self.assertFalse(
+                self._running(provider),
+                "separate selection-provider session survived dispatcher termination",
+            )
+            self.assertFalse(
+                self._running(child),
+                "selection-provider descendant survived dispatcher termination",
+            )
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+            if pidfile.exists():
+                for pid in map(int, pidfile.read_text().split()):
+                    if self._running(pid):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    @staticmethod
+    def _running(pid: int) -> bool:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+        except FileNotFoundError:
+            return False
+        return state not in {"Z", "X"}
 
     def test_slow_reader_falls_back_to_blank_composer(self) -> None:
         self._write_reader(sleep=1.0)

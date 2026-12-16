@@ -18,12 +18,38 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import NoReturn
+from types import FrameType
+from typing import Iterator, NoReturn
 
 from .core import FormatError, PlatformError
 from .mediator import validate_ciphertext
 from .runtime import disable_core_dumps
+
+class SelectionDispatchInterrupted(Exception):
+    """The mediator cancelled this one-shot explicit selection dispatch."""
+
+
+def _raise_interrupted(_number: int, _frame: FrameType | None) -> None:
+    raise SelectionDispatchInterrupted
+
+
+@contextmanager
+def termination_boundary() -> Iterator[None]:
+    """Unwind SIGINT/SIGTERM so an owned selection provider is drained."""
+    previous = {
+        number: signal.getsignal(number)
+        for number in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        for number in previous:
+            signal.signal(number, _raise_interrupted)
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
 
 MAX_SELECTION = 128 * 1024
 MAX_DRAFT = 64 * 1024
@@ -257,51 +283,50 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        disable_core_dumps()
-    except PlatformError:
-        print("sealtext-dispatch: could not harden the explicit dispatcher", file=sys.stderr)
-        return 3
-
-    data = (
-        read_selection(args.selection_reader, timeout=args.selection_timeout)
-        if args.selection_reader
-        else b""
-    )
-    kind = _selection_kind(data)
-    surface_environment = os.environ.copy()
-    if args.gpg_home:
-        surface_environment["GNUPGHOME"] = args.gpg_home
-    try:
-        if kind == "ciphertext":
-            action_args = [
-                "--sealtext-cli",
-                args.sealtext_cli,
-                "--gpg",
-                args.gpg,
-                "--composer",
-                args.composer,
-            ]
+        with termination_boundary():
+            disable_core_dumps()
+            data = (
+                read_selection(args.selection_reader, timeout=args.selection_timeout)
+                if args.selection_reader
+                else b""
+            )
+            kind = _selection_kind(data)
+            surface_environment = os.environ.copy()
             if args.gpg_home:
-                action_args.extend(("--gpg-home", args.gpg_home))
+                surface_environment["GNUPGHOME"] = args.gpg_home
+
+            if kind == "ciphertext":
+                action_args = [
+                    "--sealtext-cli",
+                    args.sealtext_cli,
+                    "--gpg",
+                    args.gpg,
+                    "--composer",
+                    args.composer,
+                ]
+                if args.gpg_home:
+                    action_args.extend(("--gpg-home", args.gpg_home))
+                _exec(
+                    args.actions,
+                    action_args,
+                    data,
+                    environment=surface_environment,
+                )
+
+            composer_args = ["--focus-loss", args.focus_loss]
+            composer_args.insert(0, "--copy" if args.copy else "--stdout")
+            if args.anchor:
+                composer_args.append(f"--anchor={args.anchor}")
+            if kind == "draft":
+                composer_args.append("--draft-stdin")
             _exec(
-                args.actions,
-                action_args,
-                data,
+                args.composer,
+                composer_args,
+                data if kind == "draft" else b"",
                 environment=surface_environment,
             )
-
-        composer_args = ["--focus-loss", args.focus_loss]
-        composer_args.insert(0, "--copy" if args.copy else "--stdout")
-        if args.anchor:
-            composer_args.append(f"--anchor={args.anchor}")
-        if kind == "draft":
-            composer_args.append("--draft-stdin")
-        _exec(
-            args.composer,
-            composer_args,
-            data if kind == "draft" else b"",
-            environment=surface_environment,
-        )
+    except SelectionDispatchInterrupted:
+        return 130
     except (OSError, PlatformError):
         print("sealtext-dispatch: private surface unavailable", file=sys.stderr)
         return 3
