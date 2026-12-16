@@ -123,3 +123,12 @@ test "$(xclip -selection clipboard -out)" = unrelated
 ./uninstall
 check_custody
 GNUPGHOME=$HOME/debian gpg --list-secret-keys "${debian[0]}"
+
+# Negative control in a separate disposable home, after both custody comparisons.
+export GNUPGHOME=$HOME/control
+mkdir -m700 "$GNUPGHOME"
+./install
+gpg --batch --passphrase '' --quick-generate-key 'Control <test@control.invalid>' ed25519 sign 0
+if ./verify; then exit 1; fi
+./uninstall
+check_custody

@@ -19,16 +19,10 @@ CHANNEL = ["xfconf-query", "-c", "xfce4-keyboard-shortcuts"]
 PROPERTY = "/commands/custom/<Primary>e"
 OWNER = ROOT / ".sealtext-test"
 MARKER = ROOT / "shortcut"
-LAUNCHERS = {
-    "sealtext": "cli",
-    "sealtext-compose": "composer",
-    "sealtext-actions": "actions",
-    "sealtext-selection-witness": "selection_witness",
-    "sealtext-dispatch": "selection_dispatcher",
-    "sealtext-xfce": "xfce",
-}
-
-
+LAUNCHERS = (
+    "sealtext", "sealtext-compose", "sealtext-actions", "sealtext-selection-witness",
+    "sealtext-dispatch", "sealtext-xfce", "sealtext-mediator",
+)
 BUNDLE = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / ".custody.json"
 
@@ -68,8 +62,10 @@ def custody():
                                                            info.st_mtime_ns)).encode()))
                 elif path.is_symlink():
                     config.append((str(rel), info.st_mode, os.readlink(path)))
-                elif path.is_file() and (len(rel.parts) > 1 or name.endswith((".conf", ".cfg"))
-                                         or name in ("options", "sshcontrol", "trustlist.txt", "common.conf")):
+                elif path.is_file() and (
+                    name.endswith((".conf", ".cfg")) or rel.parts[0] == "conf.d"
+                    or name in ("options", "sshcontrol", "trustlist.txt", "gpg.conf-2")
+                ):
                     config.append((str(rel), info.st_mode, digest(path.read_bytes())))
     return {
         "home": digest(os.fsencode(home)),
@@ -99,12 +95,9 @@ def verify():
 from pathlib import Path
 import sys
 import zipfile
-import sealtext
-import sealtext.shield
-import sealtext.ciphertext_actions
-import pyatspi
+from importlib.util import find_spec
 root = Path(sys.argv[1])
-package = Path(sealtext.__file__).resolve()
+package = Path(find_spec("sealtext").origin).resolve()
 if sys.prefix != str(root) or not package.is_relative_to(root):
     sys.exit("Unexpected Sealtext installation")
 with zipfile.ZipFile(sys.argv[2]) as wheel:
@@ -112,6 +105,9 @@ with zipfile.ZipFile(sys.argv[2]) as wheel:
         if name.startswith("sealtext/") and not name.endswith("/"):
             if (package.parents[1] / name).read_bytes() != wheel.read(name):
                 sys.exit("Installed module differs from wheel")
+import sealtext.shield
+import sealtext.ciphertext_actions
+import pyatspi
 """, ROOT, wheel], check=True)
     for name in LAUNCHERS:
         if not os.access(BIN / name, os.X_OK):
@@ -224,8 +220,8 @@ def main():
     if action not in ("install", "doctor"):
         if ROOT.is_symlink() or not OWNER.is_file() or OWNER.read_text() != COMMAND:
             sys.exit("No managed Sealtext test installation")
-    if action in ("enable", "disable", "doctor"):
-        return {"enable": enable, "disable": disable, "doctor": doctor}[action]()
+    if action in ("enable", "doctor"):
+        return {"enable": enable, "doctor": doctor}[action]()
     before = custody()
     if action == "verify" and json.loads(BASELINE.read_text()) != before:
         sys.exit("GnuPG home, secret inventory or configuration changed since installation")
@@ -235,6 +231,8 @@ def main():
             BASELINE.write_text(json.dumps(before))
         elif action == "verify":
             verify()
+        elif action == "disable":
+            disable()
         else:
             disable()
             if ENTRY.is_file() and ENTRY.read_text() == desktop():

@@ -3,9 +3,13 @@
 ## Build and install
 
 Use a reviewed commit from the public repository. Record the full commit and
-tar digest on both ends. The uncompressed source archive includes the optional
-addon source. Reproduce it with the same commit, Git version and archive
-settings. Debian supplies the interpreter and libraries separately.
+tar digest on both ends. Download the sealtext-debian13-xfce artifact from
+the successful CI run and unpack its ZIP, or build locally on Debian 13.
+The builder uses git, tar, python3-build, python3-setuptools and python3-wheel.
+It builds the pure Python wheel offline from the committed tree, fixes its
+timestamp to the commit time and normalizes permissions. For byte comparison
+use matching Debian build tool versions. Optional Fcitx source travels in
+the same tarball.
 
 ```sh
 git clone https://github.com/saya-si/sealtext.git
@@ -14,14 +18,14 @@ git switch --detach REVIEWED_COMMIT
 git rev-parse HEAD
 packaging/bundle > ../sealtext-test.tar
 packaging/bundle | cmp ../sealtext-test.tar -
-sha256sum ../sealtext-test.tar
+(cd .. && sha256sum sealtext-test.tar > sealtext-test.tar.sha256)
 ```
 
 On an XFCE machine check these Debian dependencies with the administrator.
 Keep the existing pinentry, agent, input method and password manager.
 
 ```sh
-apt install --no-install-recommends gnupg python3-pyside6.qtwidgets python3-pyatspi xfconf libxfconf-0-3 procps xclip
+apt install --no-install-recommends gnupg python3-venv python3-pyside6.qtwidgets python3-pyatspi xfconf libxfconf-0-3 procps xclip
 ```
 
 Add wl-clipboard for native Wayland. Run the following as the desktop user
@@ -29,12 +33,23 @@ in a fresh directory, with the same GNUPGHOME and XDG environment as the
 desktop session. Use a simple absolute home path without spaces.
 
 ```sh
+sha256sum -c sealtext-test.tar.sha256
 tar xf sealtext-test.tar
 cd sealtext-test
 ./packaging/xfce.py doctor
-./packaging/xfce.py install
+cat manifest.json
+./install
+./verify
 export PATH="$HOME/.local/opt/sealtext-test/bin:$PATH"
 ```
+
+Compare the manifest source commit with the reviewed revision. The checksum
+checks integrity. Authenticate the artifact through the trusted CI run.
+The installer checks the wheel digest before creating the dedicated venv
+at ~/.local/opt/sealtext-test. Pip uses --no-index and --no-deps. The venv
+uses system site packages for Debian Qt and AT-SPI. No shell profile changes
+are required. Verification compares installed modules with the local wheel,
+loads desktop libraries and checks the launchers and desktop entry.
 
 The PATH change lasts for this shell. Menu and shortcut commands use absolute
 paths. Doctor reports session and display indicators, XFCE settings daemon and
@@ -46,6 +61,18 @@ manager runs inside another process. History can persist after clipboard
 clearing. Use dummy data throughout.
 
 ## Check custody before enabling
+
+Install, verify, disable and uninstall compare pre/post GnuPG snapshots.
+Only hashes are kept in the venv. Run `./verify` again after public import
+and before removal to compare against the original baseline. The inventory
+covers secret primary and subkey fingerprints, keygrips, presence markers
+and private file metadata. Configuration checks cover nested .conf and .cfg
+files, conf.d, options, sshcontrol, trustlist.txt, modes and symlink targets
+under the selected GnuPG home. Mutable public key databases, agent sockets
+and trust state are outside that comparison. No private key content is read
+by the snapshot code. These checks detect local changes within that scope.
+They cannot attest to external token contents or detect copies made elsewhere.
+Investigate any mismatch before using an identity.
 
 Confirm Mindey's full primary **and every subkey** from github.com/mindey.gpg
 against independently authenticated records and the existing local listing.
@@ -99,8 +126,8 @@ shortcut and verify menu actions. No Sealtext daemon needs reconstitution.
 Close test surfaces before removal. From the extracted directory run
 
 ```sh
-./packaging/xfce.py disable
-./packaging/xfce.py uninstall
+./disable
+./uninstall
 ```
 
 Disable removes only the recorded shortcut while its command still matches.
@@ -176,7 +203,7 @@ before uninstalling. No input method is switched by setup.
 
 The xfce-debian-13 job in .github/workflows/ci.yml lists the packages and
 commands for a clean Debian 13 container. Run only inside a disposable
-container with a private D-Bus session and Xvfb. It compares two builds,
+container with a private D-Bus session and Xvfb. It compares two builds with different umasks, checks the exact archive before upload,
 exercises XFConf and installed launchers, exchanges dummy messages between
 two temporary GnuPG homes, checks clipboard ownership and runs the Python
 suite and optional real Fcitx smoke. The host kernel must expose
