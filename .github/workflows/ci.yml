@@ -159,3 +159,10 @@ jobs:
           cmake --build build/return -j2
           cmake --install build/return
           PYTHONPATH=src python3 adapters/fcitx5-return/smoke.py /tmp/return
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealtext-debian13-xfce
+          if-no-files-found: error
+          path: |
+            sealtext-test.tar
+            sealtext-test.tar.sha256

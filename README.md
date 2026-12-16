@@ -2,6 +2,8 @@
 
 **Portable signed, recipient-encrypted text for arbitrary storage and UI contexts.**
 
+[Debian 13 XFCE test bundle and acceptance checks](docs/debian-xfce.md)
+
 Sealtext treats ciphertext as a composable text type rather than as content trapped inside a particular vault application. A sealed object can live in a Grist cell, file, email, issue, note, database field, clipboard, QR code, or any other carrier that preserves text.
 
 ```text

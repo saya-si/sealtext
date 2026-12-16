@@ -7,10 +7,11 @@ export XDG_RUNTIME_DIR=$HOME/runtime
 mkdir -m700 "$XDG_RUNTIME_DIR"
 unset WAYLAND_DISPLAY PYTHONPATH
 dbus-update-activation-environment HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR
-packaging/bundle > "$HOME/one.tar"
+packaging/bundle > sealtext-test.tar
+sha256sum sealtext-test.tar > sealtext-test.tar.sha256
 packaging/bundle > "$HOME/two.tar"
-cmp "$HOME/one.tar" "$HOME/two.tar"
-tar xf "$HOME/one.tar" -C "$HOME"
+cmp sealtext-test.tar "$HOME/two.tar"
+tar xf sealtext-test.tar -C "$HOME"
 cd "$HOME/sealtext-test"
 manage() { ./packaging/xfce.py "$@"; }
 shortcut() { xfconf-query -c xfce4-keyboard-shortcuts "$@"; }

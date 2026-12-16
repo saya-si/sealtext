@@ -1,5 +1,5 @@
 #!/bin/sh
 set -eu
 # Archive only reviewed, committed inputs. Git records the commit timestamp.
-git archive --format=tar --prefix=sealtext-test/ HEAD \
+git -c tar.umask=0022 archive --format=tar --prefix=sealtext-test/ HEAD \
     LICENSE README.md docs src/sealtext adapters/fcitx5-return packaging/xfce.py

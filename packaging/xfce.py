@@ -15,6 +15,7 @@ DATA = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
 ENTRY = DATA / "applications/si.saya.SealtextTest.desktop"
 CHANNEL = ["xfconf-query", "-c", "xfce4-keyboard-shortcuts"]
 PROPERTY = "/commands/custom/<Primary>e"
+OWNER = ROOT / ".sealtext-test"
 MARKER = ROOT / "shortcut"
 LAUNCHERS = {
     "sealtext": "cli",
@@ -52,6 +53,7 @@ def install():
         sys.exit("Desktop entry already exists")
     source = Path(__file__).resolve().parents[1] / "src/sealtext"
     ROOT.mkdir(mode=0o700, parents=True)
+    OWNER.write_text(COMMAND)
     BIN.mkdir()
     package = ROOT / "sealtext"
     package.mkdir()
@@ -85,7 +87,7 @@ def enable():
     if not Path(COMMAND).is_file():
         sys.exit("Install first")
     properties = query("-l")
-    if MARKER.exists() and query("-p", PROPERTY) == COMMAND:
+    if MARKER.exists() and PROPERTY in properties.splitlines() and query("-p", PROPERTY) == COMMAND:
         return
     if list(conflicts(properties)):
         sys.exit("Ctrl+E is occupied. No shortcut changed.")
@@ -125,14 +127,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("install", "enable", "disable", "uninstall", "doctor"))
     action = parser.parse_args().action
+    if action not in ("install", "doctor"):
+        if ROOT.is_symlink() or not OWNER.is_file() or OWNER.read_text() != COMMAND:
+            sys.exit("No managed Sealtext test installation")
     if action == "uninstall":
         disable()
         if ENTRY.is_file() and ENTRY.read_text() == desktop():
             ENTRY.unlink()
-        if Path(COMMAND).is_file() and (ROOT / "sealtext/xfce.py").is_file():
-            shutil.rmtree(ROOT)
+        shutil.rmtree(ROOT)
     else:
-        globals()[action]()
+        {"install": install, "doctor": doctor, "enable": enable, "disable": disable}[action]()
 
 
 if __name__ == "__main__":
