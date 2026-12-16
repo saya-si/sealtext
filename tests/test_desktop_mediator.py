@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import io
 import json
 import os
@@ -20,7 +19,6 @@ from sealtext.desktop_mediator import (
     _default_composer,
     parse_args,
 )
-from sealtext.mediator import Anchor
 from sealtext.portal_shortcuts import ShortcutActivation
 
 
@@ -33,36 +31,6 @@ def activation(token: str | None = "activation-token") -> ShortcutActivation:
         options={} if token is None else {"activation_token": token},
     )
 
-def armored_envelope() -> bytes:
-    packets = (
-        b"\x84\x0b\x03"
-        + bytes.fromhex("0123456789ABCDEF")
-        + b"\x12\x00"
-        + b"\xd2\x01\x01"
-    )
-    return (
-        b"-----BEGIN PGP MESSAGE-----\n\n"
-        + base64.b64encode(packets)
-        + b"\n-----END PGP MESSAGE-----\n"
-    )
-
-
-class FakeReturnSession:
-    def __init__(self, *, commit_result: bool = True) -> None:
-        self.anchor = Anchor(11, 22, 3, 24)
-        self.maximum_ciphertext = 128 * 1024
-        self.commit_result = commit_result
-        self.commits: list[bytes] = []
-        self.closed: list[bool] = []
-
-    async def commit(self, ciphertext: bytes) -> bool:
-        self.commits.append(ciphertext)
-        return self.commit_result
-
-    def close(self, *, send_cancel: bool = True) -> None:
-        self.closed.append(send_cancel)
-
-
 
 class SettingsTests(unittest.TestCase):
     def test_explicit_absolute_paths_and_trigger_validation(self) -> None:
@@ -73,7 +41,6 @@ class SettingsTests(unittest.TestCase):
             composer.chmod(0o700)
             home = root / "gnupg"
             home.mkdir()
-            broker = root / "return.sock"
             settings, action, auxiliary = parse_args(
                 [
                     "--composer",
@@ -82,15 +49,12 @@ class SettingsTests(unittest.TestCase):
                     str(home),
                     "--preferred-trigger",
                     "CTRL+E",
-                    "--fcitx-broker",
-                    str(broker),
                 ]
             )
             self.assertEqual(action, "run")
             self.assertIsNone(auxiliary)
             self.assertEqual(settings.composer, str(composer))
             self.assertEqual(settings.preferred_trigger, "CTRL+E")
-            self.assertEqual(settings.fcitx_broker, str(broker))
 
             settings2, action2, auxiliary2 = parse_args(
                 ["--composer", str(composer), "--preferred-trigger", "none"]
@@ -114,10 +78,6 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 parse_args(
                     ["--composer", str(composer), "--app-id", "not-an-app-id"]
-                )
-            with self.assertRaises(SystemExit):
-                parse_args(
-                    ["--composer", str(composer), "--fcitx-broker", "relative.sock"]
                 )
 
     def test_probe_needs_no_composer(self) -> None:
@@ -194,107 +154,6 @@ class ComposerSupervisorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProcessLookupError):
             os.killpg(group, 0)
 
-    async def test_fcitx_session_uses_stdout_anchor_and_commits_exact_ciphertext(self) -> None:
-        marker = self.root / "direct.json"
-        armor = armored_envelope()
-        composer = self.script(
-            "import json,pathlib,sys\n"
-            f"pathlib.Path({str(marker)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-            f"sys.stdout.buffer.write({armor!r})\n"
-        )
-        broker = self.root / "return.sock"
-        session = FakeReturnSession()
-        session.anchor = Anchor(-1920, 22, 3, 24)
-        supervisor = ComposerSupervisor(
-            MediatorSettings(
-                str(composer), str(self.home), "CTRL+E", "", None,
-                fcitx_broker=str(broker),
-            )
-        )
-        with patch.object(
-            desktop_mediator.FcitxReturnSession,
-            "try_begin",
-            new=AsyncMock(return_value=session),
-        ) as begin:
-            self.assertTrue(await supervisor.activate(activation()))
-            await self.wait_for(marker)
-            for _ in range(200):
-                if not supervisor.active:
-                    break
-                await asyncio.sleep(0.01)
-        begin.assert_awaited_once_with(str(broker))
-        self.assertEqual(
-            json.loads(marker.read_text()),
-            ["--stdout", "--anchor=-1920,22,3,24", "--focus-loss", "mask"],
-        )
-        self.assertEqual(session.commits, [armor])
-        self.assertEqual(session.closed, [False])
-        self.assertFalse(supervisor.active)
-
-    async def test_stale_commit_reports_failure_without_retry(self):
-        composer = self.script(f"import sys; sys.stdout.buffer.write({armored_envelope()!r})\n")
-        session = FakeReturnSession(commit_result=False)
-        supervisor = ComposerSupervisor(MediatorSettings(
-            str(composer), None, None, "", None, fcitx_broker=str(self.root / "return.sock")
-        ))
-        with patch.object(desktop_mediator.FcitxReturnSession, "try_begin",
-                          new=AsyncMock(return_value=session)):
-            self.assertTrue(await supervisor.activate(activation()))
-            self.assertFalse(await supervisor.wait_task)
-        self.assertEqual(session.commits, [armored_envelope()])
-        self.assertEqual(session.closed, [True])
-
-    async def test_invalid_direct_result_never_commits_and_cancels_capability(self) -> None:
-        composer = self.script("import sys; sys.stdout.buffer.write(b'not armor')\n")
-        session = FakeReturnSession()
-        supervisor = ComposerSupervisor(
-            MediatorSettings(
-                str(composer), None, None, "", None,
-                fcitx_broker=str(self.root / "return.sock"),
-            )
-        )
-        with patch.object(
-            desktop_mediator.FcitxReturnSession,
-            "try_begin",
-            new=AsyncMock(return_value=session),
-        ):
-            self.assertTrue(await supervisor.activate(activation()))
-            for _ in range(200):
-                if not supervisor.active:
-                    break
-                await asyncio.sleep(0.01)
-        self.assertEqual(session.commits, [])
-        self.assertEqual(session.closed, [True])
-        self.assertFalse(supervisor.active)
-
-    async def test_no_context_keeps_ciphertext_clipboard_fallback(self) -> None:
-        marker = self.root / "fallback.json"
-        composer = self.script(
-            "import json,pathlib,sys\n"
-            f"pathlib.Path({str(marker)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-        )
-        broker = self.root / "return.sock"
-        supervisor = ComposerSupervisor(
-            MediatorSettings(
-                str(composer), None, None, "", None, fcitx_broker=str(broker)
-            )
-        )
-        with patch.object(
-            desktop_mediator.FcitxReturnSession,
-            "try_begin",
-            new=AsyncMock(return_value=None),
-        ):
-            self.assertTrue(await supervisor.activate(activation()))
-            await self.wait_for(marker)
-            for _ in range(100):
-                if not supervisor.active:
-                    break
-                await asyncio.sleep(0.01)
-        self.assertEqual(
-            json.loads(marker.read_text()),
-            ["--copy", "--focus-loss", "mask"],
-        )
-
     async def test_activation_is_rejected_as_soon_as_shutdown_begins(self) -> None:
         marker = self.root / "stopping"
         composer = self.script(
@@ -313,33 +172,6 @@ class ComposerSupervisorTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertFalse(await supervisor.activate(activation("during-stop")))
         await stopping
-        self.assertFalse(supervisor.active)
-
-    async def test_stop_closes_pending_return_capability_before_process(self) -> None:
-        marker = self.root / "pending"
-        composer = self.script(
-            "import pathlib,signal,time\n"
-            f"pathlib.Path({str(marker)!r}).write_text('started')\n"
-            "signal.signal(signal.SIGTERM,lambda *_:None)\n"
-            "time.sleep(30)\n"
-        )
-        session = FakeReturnSession()
-        supervisor = ComposerSupervisor(
-            MediatorSettings(
-                str(composer), None, None, "", None,
-                fcitx_broker=str(self.root / "return.sock"),
-            )
-        )
-        supervisor.GRACE_SECONDS = 0.02
-        with patch.object(
-            desktop_mediator.FcitxReturnSession,
-            "try_begin",
-            new=AsyncMock(return_value=session),
-        ):
-            self.assertTrue(await supervisor.activate(activation()))
-            await self.wait_for(marker)
-            await supervisor.stop()
-        self.assertTrue(session.closed and session.closed[0])
         self.assertFalse(supervisor.active)
 
     async def test_no_activation_token_is_removed_and_exit_clears_slot(self) -> None:

@@ -8,8 +8,8 @@ the successful CI run and unpack its ZIP, or build locally on Debian 13.
 The builder uses git, tar, python3-build, python3-setuptools and python3-wheel.
 It builds the pure Python wheel offline from the committed tree, fixes its
 timestamp to the commit time and normalizes permissions. For byte comparison
-use matching Debian build tool versions. Optional Fcitx source travels in
-the same tarball.
+use matching Debian build tool versions. The release intentionally excludes the experimental direct-return socket;
+ciphertext-only clipboard return is the portable boundary.
 
 ```sh
 git clone https://github.com/saya-si/sealtext.git
@@ -143,8 +143,8 @@ Close test surfaces before removal. From the extracted directory run
 ```
 
 Disable removes only the recorded shortcut while its command still matches.
-Uninstall removes the matching menu entry and dedicated test tree, including
-any optional addon installed there. Keep unrelated files out of that tree.
+Uninstall removes the matching menu entry and dedicated test tree. Keep
+unrelated files out of that tree.
 Reinstall from the same archive and repeat. Check existing shortcuts,
 password manager, input and signing still work.
 
@@ -182,34 +182,13 @@ Compare digests, signed recipients, signer and exact reply. A wrong target
 must release nothing. Record pass/fail privately. Never post keys, private
 labels or live ciphertext as fixtures.
 
-## Optional precision return
+## Direct return is withheld from this alpha
 
-Only test in an isolated Fcitx session. Install build-essential, cmake,
-fcitx5 and libfcitx5core-dev there. See the [broker](../adapters/fcitx5-return/README.md)
-for protocol limits. With no broker the normal shortcut still uses copy.
-
-```sh
-prefix="$HOME/.local/opt/sealtext-test/return"
-cmake -S adapters/fcitx5-return -B build -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib
-cmake --build build
-cmake --install build
-FCITX_ADDON_DIRS="$prefix/lib/fcitx5:/usr/lib/$(gcc -dumpmachine)/fcitx5" \
-FCITX_DATA_DIRS="$prefix/share/fcitx5:/usr/share/fcitx5" fcitx5 -D
-```
-
-Leave that instance running in the isolated session. Bind a free test key
-to the expanded absolute command printed by
-
-```sh
-echo "$HOME/.local/opt/sealtext-test/bin/sealtext-xfce direct $XDG_RUNTIME_DIR/sealtext/fcitx-return.sock"
-```
-
-Focus an Fcitx-aware GTK or Qt field and invoke that key. Expect one exact
-commit to the retained field. Repeat with a changed target or focus and
-expect no insertion. Missing context at launch selects ciphertext copy.
-After a refused or uncertain commit, inspect the target before explicitly
-retrying with compose. Remove the test binding and stop the isolated instance
-before uninstalling. No input method is switched by setup.
+The public alpha deliberately uses ciphertext-only clipboard return. An earlier
+experimental Fcitx socket accepted any same-UID client and therefore did not
+provide a sufficient insertion capability boundary. It is not shipped in this
+bundle. Future direct return must authenticate an unforgeable mediator
+capability before the retained input context accepts a payload.
 
 ## Automated checks
 
@@ -218,6 +197,6 @@ commands for a clean Debian 13 container. Run only inside a disposable
 container with a private D-Bus session and Xvfb. It compares two builds with different umasks, checks the exact archive before upload,
 exercises XFConf and installed launchers, exchanges dummy messages between
 two temporary GnuPG homes, checks clipboard ownership and runs the Python
-suite and optional real Fcitx smoke. The host kernel must expose
+suite. Direct return is outside this release. The host kernel must expose
 /proc/self/coredump_filter. Live GTK/Qt, session restart and the actual
 Mindey/Flow exchange remain separate acceptance checks.

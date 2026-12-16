@@ -155,25 +155,11 @@ jobs:
           sha256sum sealtext-test.tar > sealtext-test.tar.sha256
           (umask 077; packaging/bundle > /tmp/rebuild.tar)
           cmp sealtext-test.tar /tmp/rebuild.tar
-      - name: Exercise the distribution archive without Fcitx
+      - name: Exercise the distribution archive
         run: |
           xvfb-run -a dbus-run-session -- packaging/test-debian
       - name: Exercise Qt, clipboard, keyring and selection guards
         run: PYTHONPATH=src QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
-      - name: Build optional Fcitx addon and test real input contexts
-        run: |
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake fcitx5 libfcitx5core-dev python3-gi gir1.2-glib-2.0
-          tar xf sealtext-test.tar -C /tmp
-          cmake -S /tmp/sealtext-test/adapters/fcitx5-return -B build/return \
-            -DCMAKE_INSTALL_PREFIX=/tmp/return -DCMAKE_INSTALL_LIBDIR=lib
-          cmake --build build/return -j2
-          cmake --install build/return
-          cd /tmp/sealtext-test
-          ./install
-          "$HOME/.local/opt/sealtext-test/bin/python" adapters/fcitx5-return/smoke.py /tmp/return
-          ./verify
-          ./uninstall
       - name: Confirm tested archive before upload
         run: sha256sum -c sealtext-test.tar.sha256
       - uses: actions/upload-artifact@v4

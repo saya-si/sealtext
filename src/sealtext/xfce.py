@@ -1,10 +1,8 @@
 """Single-shot XFCE entry points. No daemon, history or synthetic input."""
 import argparse
-import asyncio
 from io import BytesIO
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -53,60 +51,11 @@ def import_public(path, pins):
     verify(pins)
 
 
-async def direct(socket):
-    from .desktop_mediator import ComposerSupervisor, MediatorSettings
-    from .portal_shortcuts import ShortcutActivation
-
-    supervisor = ComposerSupervisor(MediatorSettings(
-        COMPOSER, None, None, "", None, fcitx_broker=socket,
-    ))
-    loop = asyncio.get_running_loop()
-    previous = {}
-    interrupted = None
-    waiter = None
-
-    def cancel(number):
-        nonlocal interrupted
-        if interrupted is None:
-            interrupted = number
-            # During spawn, let activate finish registering the private group.
-            # Only cancel our wait, never the supervisor's cleanup task.
-            if waiter is not None:
-                waiter.cancel()
-
-    try:
-        for number in (signal.SIGTERM, signal.SIGINT):
-            previous[number] = signal.getsignal(number)
-            loop.add_signal_handler(number, cancel, number)
-        await supervisor.activate(ShortcutActivation("", "", 0, None, {}))
-        if interrupted is not None:
-            return 128 + interrupted
-        waiter = asyncio.shield(supervisor.wait_task)
-        try:
-            confirmed = await waiter
-        except asyncio.CancelledError:
-            if interrupted is None:
-                raise
-            return 128 + interrupted
-        if not confirmed:
-            print("Return unconfirmed. Check the target before retrying with compose.", file=sys.stderr)
-            return 1
-        return 0
-    finally:
-        try:
-            await supervisor.stop()
-        finally:
-            for number, handler in previous.items():
-                loop.remove_signal_handler(number)
-                signal.signal(number, handler)
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="sealtext-xfce")
     commands = parser.add_subparsers(dest="action")
     for action in ("compose", "copied", "dispatch"):
         commands.add_parser(action)
-    commands.add_parser("direct").add_argument("socket")
     for action in ("verify-local", "import-public"):
         command = commands.add_parser(action)
         if action == "import-public":
@@ -130,8 +79,6 @@ def main(argv=None):
             ], data)
         elif args.action == "compose":
             os.execl(COMPOSER, COMPOSER, "--copy")
-        elif args.action == "direct":
-            return asyncio.run(direct(args.socket))
         else:
             return selection_dispatcher.main([
                 "--composer", COMPOSER, "--actions", ACTIONS, "--sealtext-cli", CLI,

@@ -39,7 +39,7 @@ The command-line core establishes the cryptographic semantics. Desktop adapters 
 - **carry / forward** — move the exact ciphertext without decrypting it;
 - **grant / rekey** — decrypt locally and create a new signed object for a changed recipient set.
 
-The optional [explicit Ctrl+E dispatcher](docs/selection-dispatch.md) reads one live selection only after invocation and does not monitor clipboard history. Fcitx remains an optional precision-return backend rather than a dependency. The portable core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
+The optional [explicit Ctrl+E dispatcher](docs/selection-dispatch.md) reads one live selection only after invocation and does not monitor clipboard history. This alpha returns ciphertext through an explicit clipboard action; direct input-context return is withheld pending an authenticated capability boundary. The portable core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
 
 ## Two different authority classes
 

@@ -19,9 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from .core import FormatError, PlatformError, PolicyError
-from .fcitx_return import FcitxReturnError, FcitxReturnSession
-from .mediator import MAX_CIPHERTEXT, validate_ciphertext
+from .core import PlatformError, PolicyError
 from .desktop_entry import (
     APPLICATION_ID,
     install_desktop_entry,
@@ -44,7 +42,6 @@ class MediatorSettings:
     parent_window: str
     bus_address: str | None
     app_id: str | None = APPLICATION_ID
-    fcitx_broker: str | None = None
 
     def __post_init__(self) -> None:
         composer = Path(self.composer)
@@ -61,10 +58,6 @@ class MediatorSettings:
             self.app_id,
         ):
             raise ValueError("invalid portal application ID")
-        if self.fcitx_broker is not None:
-            broker = Path(self.fcitx_broker)
-            if not broker.is_absolute() or len(os.fsencode(self.fcitx_broker)) >= 104:
-                raise ValueError("Fcitx broker path must be a short absolute path")
 
 
 class ComposerSupervisor:
@@ -75,14 +68,13 @@ class ComposerSupervisor:
     def __init__(self, settings: MediatorSettings) -> None:
         self.settings = settings
         self.process: asyncio.subprocess.Process | None = None
-        self.wait_task: asyncio.Task[bool] | None = None
-        self.return_session: FcitxReturnSession | None = None
+        self.wait_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._stopping = False
 
     @property
     def active(self) -> bool:
-        return self.wait_task is not None
+        return self.process is not None and self.process.returncode is None
 
     async def activate(self, activation: ShortcutActivation) -> bool:
         async with self._lock:
@@ -95,124 +87,29 @@ class ComposerSupervisor:
                 environment["XDG_ACTIVATION_TOKEN"] = activation.activation_token
             else:
                 environment.pop("XDG_ACTIVATION_TOKEN", None)
-
-            session: FcitxReturnSession | None = None
-            try:
-                session = await FcitxReturnSession.try_begin(self.settings.fcitx_broker)
-            except (FcitxReturnError, OSError):
-                # The precision backend is optional. Its absence or refusal
-                # retains the explicit ciphertext-only clipboard path.
-                session = None
-
-            arguments = ["--focus-loss", "mask"]
-            output = asyncio.subprocess.DEVNULL
-            if session is None:
-                arguments.insert(0, "--copy")
-            else:
-                anchor = session.anchor
-                arguments[:0] = [
-                    "--stdout",
-                    (
-                        f"--anchor={anchor.x},{anchor.y},"
-                        f"{anchor.width},{anchor.height}"
-                    ),
-                ]
-                output = asyncio.subprocess.PIPE
-
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    self.settings.composer,
-                    *arguments,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=environment,
-                    start_new_session=True,
-                )
-            except BaseException:
-                if session is not None:
-                    session.close()
-                raise
+            process = await asyncio.create_subprocess_exec(
+                self.settings.composer,
+                "--copy",
+                "--focus-loss",
+                "mask",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=environment,
+                start_new_session=True,
+            )
             self.process = process
-            self.return_session = session
-            self.wait_task = asyncio.create_task(self._wait(process, session))
+            self.wait_task = asyncio.create_task(self._wait(process))
             return True
 
-    @staticmethod
-    async def _read_bounded(
-        stream: asyncio.StreamReader,
-        maximum: int,
-    ) -> bytes:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = await stream.read(min(65536, maximum + 1 - total))
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > maximum:
-                raise PolicyError("composer returned oversized ciphertext")
-
-    async def _terminate_group(self, process: asyncio.subprocess.Process) -> None:
-        group = process.pid
-        if process.returncode is None:
-            try:
-                os.killpg(group, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(process.wait(), self.GRACE_SECONDS)
-            except asyncio.TimeoutError:
-                try:
-                    os.killpg(group, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await process.wait()
-        if self._group_exists(group):
-            try:
-                os.killpg(group, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-    async def _wait(
-        self,
-        process: asyncio.subprocess.Process,
-        session: FcitxReturnSession | None,
-    ) -> bool:
-        committed = False
-        clean_exit = False
+    async def _wait(self, process: asyncio.subprocess.Process) -> None:
         try:
-            output = b""
-            if session is not None:
-                assert process.stdout is not None
-                output = await self._read_bounded(
-                    process.stdout,
-                    min(MAX_CIPHERTEXT, session.maximum_ciphertext),
-                )
-            status = await process.wait()
-            clean_exit = status == 0 and not self._group_exists(process.pid)
-            if clean_exit and session is not None and output:
-                # The composer already validates its result. Parse the outer
-                # envelope again in the mediator before crossing the backend.
-                ciphertext = validate_ciphertext(output)
-                committed = await session.commit(ciphertext.data)
-        except (OSError, FormatError, PolicyError, FcitxReturnError):
-            clean_exit = False
+            await process.wait()
         finally:
-            if not clean_exit:
-                await self._terminate_group(process)
-            if session is not None:
-                session.close(send_cancel=not committed)
-            # A successful direct commit is intentionally silent. A stale
-            # context fails closed; the user may invoke the shield again and
-            # the portable clipboard fallback remains available without Fcitx.
             async with self._lock:
                 if self.process is process:
                     self.process = None
-                    self.return_session = None
                     self.wait_task = None
-        return clean_exit and (session is None or committed)
 
     @staticmethod
     def _group_exists(group: int) -> bool:
@@ -229,10 +126,6 @@ class ComposerSupervisor:
             self._stopping = True
             process = self.process
             task = self.wait_task
-            session = self.return_session
-            if session is not None:
-                session.close()
-                self.return_session = None
         if process is None:
             return
         group = process.pid
@@ -397,10 +290,6 @@ def parse_args(
     parser.add_argument("--parent-window", default="", help=argparse.SUPPRESS)
     parser.add_argument("--bus-address", help=argparse.SUPPRESS)
     parser.add_argument(
-        "--fcitx-broker",
-        help="optional private Fcitx return socket; otherwise copy ciphertext explicitly",
-    )
-    parser.add_argument(
         "--xdg-data-home",
         help="alternate absolute XDG data home for desktop-entry management",
     )
@@ -446,7 +335,6 @@ def parse_args(
             parent_window=args.parent_window,
             bus_address=args.bus_address,
             app_id=app_id,
-            fcitx_broker=args.fcitx_broker,
         )
         ShortcutSpec(DesktopMediator.SHORTCUT_ID, "Compose private Sealtext", trigger)
     except ValueError as exc:
