@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added explicit Ctrl+E selection dispatch without clipboard monitoring: no live selection opens a blank shield, ordinary selected UTF-8 prefills the private composer, and one selected Sealtext object opens a one-shot recipient/action palette. A focused, visible AT-SPI text range beneath the active window supplies liveness while Wayland primary selection preserves agreeing exact bytes; cancellation uses a non-swallowable runtime boundary, unwinds both dispatcher and witness, and drains separately-sessioned selection readers.
+- Added explicit Ctrl+E selection dispatch without clipboard monitoring: no live selection opens a blank shield, ordinary selected UTF-8 prefills the private composer, and one selected Sealtext object opens a one-shot recipient/action palette. A focused, visible AT-SPI text range beneath the active window supplies liveness while Wayland primary selection preserves agreeing exact bytes; cancellation uses a non-swallowable runtime boundary, unwinds both dispatcher and witness, drains separately-sessioned selection readers, and preserves one configured GnuPG executable through composition and Edit & reseal.
 - Added bounded `--draft-stdin` composition and sealed anonymous-memory handoff between the selection dispatcher and private surfaces; selected text never enters argv, environment variables, a plaintext temporary file or the ordinary clipboard.
 - Replaced the clipboard-recognition daemon with an explicit one-ciphertext `sealtext-actions` process, including inspect, timed reveal, warned plaintext copy, and direct edit-into-fresh-composer actions.
 

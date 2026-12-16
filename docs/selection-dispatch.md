@@ -125,3 +125,5 @@ exec sealtext-dispatch \
   --gpg-home /absolute/gnupg/home \
   "$@"
 ```
+
+- The configured GnuPG home and executable are propagated consistently to every cryptographic surface.

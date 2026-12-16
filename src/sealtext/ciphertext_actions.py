@@ -195,6 +195,7 @@ class ProcessJob(QObject):
 
         self._process = QProcess(self)
         environment = QProcessEnvironment.systemEnvironment()
+        environment.insert("SEALTEXT_GPG", settings.gpg_bin)
         if settings.gpg_home:
             environment.insert("GNUPGHOME", settings.gpg_home)
         self._process.setProcessEnvironment(environment)

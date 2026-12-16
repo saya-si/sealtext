@@ -64,7 +64,7 @@ class SelectionDispatcherTests(unittest.TestCase):
             " seals=fcntl.fcntl(0,fcntl.F_GET_SEALS)\n"
             "except OSError:\n"
             " seals=0\n"
-            f"value={{'target':{label!r},'args':sys.argv[1:],'stdin_hex':data.hex(),'stdin_seals':seals,'gnupg':os.environ.get('GNUPGHOME')}}\n"
+            f"value={{'target':{label!r},'args':sys.argv[1:],'stdin_hex':data.hex(),'stdin_seals':seals,'gnupg':os.environ.get('GNUPGHOME'),'gpg':os.environ.get('SEALTEXT_GPG')}}\n"
             "pathlib.Path(os.environ['DISPATCH_RECORD']).write_text(json.dumps(value))\n"
         )
         path.chmod(0o700)
@@ -128,6 +128,18 @@ class SelectionDispatcherTests(unittest.TestCase):
         )
         self.assertEqual(result["target"], "composer")
         self.assertEqual(result["gnupg"], str(configured))
+
+    def test_configured_gpg_executable_reaches_composer_and_actions(self) -> None:
+        configured = "/bin/false"
+        composer = self.run_dispatch(b"", "--gpg", configured)
+        self.assertEqual(composer["target"], "composer")
+        self.assertEqual(composer["gpg"], configured)
+
+        actions = self.run_dispatch(armored_envelope(), "--gpg", configured)
+        self.assertEqual(actions["target"], "actions")
+        self.assertEqual(actions["gpg"], configured)
+        position = actions["args"].index("--gpg")
+        self.assertEqual(actions["args"][position + 1], configured)
 
     def test_normal_text_prefills_private_composer_exactly(self) -> None:
         selection = "selected\ntext 🌐\n".encode()

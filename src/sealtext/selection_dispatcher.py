@@ -269,6 +269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             kind = _selection_kind(data)
             surface_environment = os.environ.copy()
+            surface_environment["SEALTEXT_GPG"] = args.gpg
             if args.gpg_home:
                 surface_environment["GNUPGHOME"] = args.gpg_home
 

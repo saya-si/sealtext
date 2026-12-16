@@ -379,6 +379,34 @@ class CiphertextActionTests(unittest.TestCase):
         self.assertNotIn("private draft", " ".join(job._arguments))
         job.deleteLater()
 
+    def test_process_job_exports_configured_gpg_for_edit_and_reseal(self) -> None:
+        settings = recognizer.Settings(
+            "/bin/true",
+            "/opt/sealtext-test/gpg",
+            "/tmp/sealtext-test-gnupg",
+            "/bin/true",
+        )
+        job = recognizer.ProcessJob(
+            settings,
+            "program",
+            b"private draft",
+            "--copy",
+            "--draft-stdin",
+            timeout_ms=1000,
+            max_output=0,
+            program="/bin/true",
+        )
+        environment = job._process.processEnvironment()
+        self.assertEqual(
+            environment.value("SEALTEXT_GPG"),
+            "/opt/sealtext-test/gpg",
+        )
+        self.assertEqual(
+            environment.value("GNUPGHOME"),
+            "/tmp/sealtext-test-gnupg",
+        )
+        job.deleteLater()
+
     def test_worker_command_pins_the_reviewed_executable(self) -> None:
         program, arguments = recognizer._worker_command(
             self.settings, "recognize", "--compact"
