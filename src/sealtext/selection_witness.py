@@ -10,42 +10,13 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
-import signal
 import sys
 from collections.abc import Sequence
-from contextlib import contextmanager
 from pathlib import Path
-from types import FrameType
-from typing import Iterator
 
 from .core import PlatformError
-from .runtime import disable_core_dumps
+from .runtime import TerminationRequested, disable_core_dumps, termination_boundary
 from .selection_dispatcher import DEFAULT_TIMEOUT, MAX_SELECTION, read_selection
-
-
-class SelectionWitnessInterrupted(Exception):
-    """The outer dispatcher cancelled this bounded selection witness."""
-
-
-def _raise_interrupted(_number: int, _frame: FrameType | None) -> None:
-    raise SelectionWitnessInterrupted
-
-
-@contextmanager
-def termination_boundary() -> Iterator[None]:
-    """Turn SIGINT/SIGTERM into normal unwinding so nested readers drain."""
-    previous = {
-        number: signal.getsignal(number)
-        for number in (signal.SIGINT, signal.SIGTERM)
-    }
-    try:
-        for number in previous:
-            signal.signal(number, _raise_interrupted)
-        yield
-    finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-
 
 def live_selection_candidate(
     *,
@@ -237,7 +208,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
             return 0
-    except SelectionWitnessInterrupted:
+    except TerminationRequested:
         # The outer dispatcher owns the witness process group. Normal unwinding
         # above ensures a separately-sessioned primary reader is also drained.
         return 130

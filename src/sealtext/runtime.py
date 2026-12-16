@@ -3,14 +3,45 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from collections.abc import Sequence
+from types import FrameType
 
 from .core import PlatformError
 
 _PR_GET_DUMPABLE = 3
 _PR_SET_DUMPABLE = 4
+
+
+class TerminationRequested(BaseException):
+    """SIGINT/SIGTERM requested bounded cleanup before process exit.
+
+    This deliberately derives from BaseException so broad provider-level
+    ``except Exception`` handlers cannot accidentally swallow cancellation.
+    """
+
+
+def _raise_termination(_number: int, _frame: FrameType | None) -> None:
+    raise TerminationRequested
+
+
+@contextmanager
+def termination_boundary() -> Iterator[None]:
+    """Convert SIGINT/SIGTERM into non-swallowable normal stack unwinding."""
+    previous = {
+        number: signal.getsignal(number)
+        for number in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        for number in previous:
+            signal.signal(number, _raise_termination)
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def _linux_prctl() -> object:

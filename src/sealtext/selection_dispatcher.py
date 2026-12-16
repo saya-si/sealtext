@@ -18,38 +18,12 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from contextlib import contextmanager
 from pathlib import Path
-from types import FrameType
-from typing import Iterator, NoReturn
+from typing import NoReturn
 
 from .core import FormatError, PlatformError
 from .mediator import validate_ciphertext
-from .runtime import disable_core_dumps
-
-class SelectionDispatchInterrupted(Exception):
-    """The mediator cancelled this one-shot explicit selection dispatch."""
-
-
-def _raise_interrupted(_number: int, _frame: FrameType | None) -> None:
-    raise SelectionDispatchInterrupted
-
-
-@contextmanager
-def termination_boundary() -> Iterator[None]:
-    """Unwind SIGINT/SIGTERM so an owned selection provider is drained."""
-    previous = {
-        number: signal.getsignal(number)
-        for number in (signal.SIGINT, signal.SIGTERM)
-    }
-    try:
-        for number in previous:
-            signal.signal(number, _raise_interrupted)
-        yield
-    finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-
+from .runtime import TerminationRequested, disable_core_dumps, termination_boundary
 
 MAX_SELECTION = 128 * 1024
 MAX_DRAFT = 64 * 1024
@@ -98,61 +72,64 @@ def _terminate(process: subprocess.Popen[bytes]) -> None:
 def read_selection(
     reader: str, *arguments: str, timeout: float = DEFAULT_TIMEOUT
 ) -> bytes:
-    """Read one bounded, provider-witnessed selection."""
-    process = subprocess.Popen(
-        [reader, *arguments],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    assert process.stdout is not None
-    fd = process.stdout.fileno()
-    os.set_blocking(fd, False)
-    selector = selectors.DefaultSelector()
-    selector.register(fd, selectors.EVENT_READ)
-    chunks: list[bytes] = []
-    total = 0
-    deadline = time.monotonic() + timeout
-    eof = False
-    try:
-        while not eof:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _terminate(process)
-                return b""
-            events = selector.select(remaining)
-            if not events:
-                if process.poll() is not None:
-                    break
-                continue
-            for _key, _mask in events:
-                try:
-                    chunk = os.read(fd, min(65536, MAX_SELECTION + 1 - total))
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    eof = True
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-                if total > MAX_SELECTION:
+    """Read one bounded provider and always drain its separate process group."""
+    with termination_boundary():
+        process = subprocess.Popen(
+            [reader, *arguments],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        assert process.stdout is not None
+        fd = process.stdout.fileno()
+        os.set_blocking(fd, False)
+        selector = selectors.DefaultSelector()
+        selector.register(fd, selectors.EVENT_READ)
+        chunks: list[bytes] = []
+        total = 0
+        deadline = time.monotonic() + timeout
+        eof = False
+        try:
+            while not eof:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     _terminate(process)
                     return b""
-        try:
-            status = process.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            _terminate(process)
-            return b""
-        if _group_exists(process.pid):
-            _terminate(process)
-            return b""
-        return b"".join(chunks) if status == 0 else b""
-    finally:
-        selector.close()
-        process.stdout.close()
-        if process.poll() is None:
-            _terminate(process)
+                events = selector.select(remaining)
+                if not events:
+                    if process.poll() is not None:
+                        break
+                    continue
+                for _key, _mask in events:
+                    try:
+                        chunk = os.read(fd, min(65536, MAX_SELECTION + 1 - total))
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        eof = True
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > MAX_SELECTION:
+                        _terminate(process)
+                        return b""
+            try:
+                status = process.wait(
+                    timeout=max(0.0, deadline - time.monotonic())
+                )
+            except subprocess.TimeoutExpired:
+                _terminate(process)
+                return b""
+            if _group_exists(process.pid):
+                _terminate(process)
+                return b""
+            return b"".join(chunks) if status == 0 else b""
+        finally:
+            selector.close()
+            process.stdout.close()
+            if process.poll() is None or _group_exists(process.pid):
+                _terminate(process)
 
 
 def _selection_kind(data: bytes) -> str:
@@ -325,7 +302,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 data if kind == "draft" else b"",
                 environment=surface_environment,
             )
-    except SelectionDispatchInterrupted:
+    except TerminationRequested:
         return 130
     except (OSError, PlatformError):
         print("sealtext-dispatch: private surface unavailable", file=sys.stderr)

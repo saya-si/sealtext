@@ -48,9 +48,10 @@ backend may provide a stronger witness for applications that do not.
 ## Custody and transport
 
 The witness and dispatcher are short-lived. There is no clipboard observer.
-SIGINT/SIGTERM unwind both the dispatcher and witness normally. Therefore a
-separately-sessioned selection provider, its primary reader, and all descendants
-are drained before exit. Selected bytes are:
+SIGINT/SIGTERM become a non-ordinary cancellation exception, so provider-level
+`except Exception` handlers cannot swallow shutdown. Both dispatcher and witness
+unwind normally; separately-sessioned selection providers, primary readers, and
+all descendants are drained before exit. Selected bytes are:
 
 - bounded to 128 KiB;
 - never placed in argv or environment variables;
