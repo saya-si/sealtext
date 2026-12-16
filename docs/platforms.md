@@ -7,7 +7,7 @@ A row marked **live** was exercised by a person on the named system. A row marke
 | Surface | Environment | Evidence in `v0.1.0-alpha.1` | Status |
 |---|---|---|---|
 | Portable CLI and OpenPGP object | Linux, Python 3.11+, GnuPG 2.2+ | Python 3.11–3.13 matrix; GnuPG 2.2, 2.4.4 and newer; two-way OpenPGP.js exchange | CI |
-| Private shield, selected plaintext and selected ciphertext actions | Fedora 45 KDE Wayland, Flow `saya-main` | Physical `Ctrl+E`, exact Firefox AT-SPI selection, recipient-aware action palette, ciphertext-only fallback | **Live** |
+| Private shield, selected plaintext and selected ciphertext actions | Fedora 45 KDE Wayland, Flow `self-main`, `mindey-main`, `saya-main` | World-local principals; `Ctrl+E` exact Qt/Firefox AT-SPI selection; `Ctrl+Alt+E` one-shot clipboard draft/ciphertext actions; ciphertext-only return | **Live** |
 | Direct input-context return | — | Withheld after security review; alpha uses explicit ciphertext-only clipboard return | **Not shipped** |
 | XFCE bundle | Debian 13 XFCE/X11 | Deterministic wheel/archive, install/verify/enable/disable/uninstall, custody checks and explicit clipboard behavior | CI |
 | XFCE bundle | Debian 12 XFCE/X11, ThinkPad E14 | Wheel install, GnuPG custody unchanged, manual `compose` and `copied` actions | **Live** |
