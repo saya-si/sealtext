@@ -142,12 +142,11 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates git gnupg python3-pyside6.qtwidgets python3-pyatspi xfconf \
+            ca-certificates git gnupg python3-pyside6.qtwidgets python3-pyatspi xfconf libxfconf-0-3 \
             procps xclip xvfb xauth dbus-daemon
       - uses: actions/checkout@v4
       - name: Rebuild and exercise the installed bundle without Fcitx
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           xvfb-run -a dbus-run-session -- packaging/test-debian
       - name: Exercise Qt, clipboard, keyring and selection guards
         run: PYTHONPATH=src QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v

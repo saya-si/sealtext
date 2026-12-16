@@ -1,10 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 export HOME=$(mktemp -d)
+git config --global --add safe.directory "$PWD"
 export XDG_DATA_HOME=$HOME/data XDG_CONFIG_HOME=$HOME/config
 export XDG_RUNTIME_DIR=$HOME/runtime
 mkdir -m700 "$XDG_RUNTIME_DIR"
 unset WAYLAND_DISPLAY PYTHONPATH
+dbus-update-activation-environment HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR
 packaging/bundle > "$HOME/one.tar"
 packaging/bundle > "$HOME/two.tar"
 cmp "$HOME/one.tar" "$HOME/two.tar"
