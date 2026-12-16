@@ -48,6 +48,33 @@ This path is independent of Fcitx. Applications must expose a usable accessible
 text selection. A browser extension, native app adapter, or optional input-method
 backend may provide a stronger witness for applications that do not.
 
+
+## Explicit clipboard source
+
+Clipboard bytes are never inspected ambiently. A separate explicit invocation may
+use `sealtext-clipboard-read` as the dispatcher source:
+
+```sh
+sealtext-dispatch \
+  --composer /absolute/path/sealtext-compose \
+  --actions /absolute/path/sealtext-actions \
+  --sealtext-cli /absolute/path/sealtext \
+  --selection-reader /absolute/path/sealtext-clipboard-read \
+  --copy
+```
+
+This is suitable for a `Ctrl+Alt+E` binding. It reads the current text clipboard
+once, applies the same bounded classifier and anonymous sealed-memory transport,
+and exits. Ordinary UTF-8 becomes a private draft; exact Sealtext armor opens the
+action palette. Empty, binary, oversized or unavailable clipboard content opens a
+blank shield. No process remains to observe later clipboard changes.
+
+This path is useful for carriers whose focused object does not expose its value as
+a live accessibility selection. In Grist, for example, copy the focused cell and
+then invoke the clipboard action. A direct decrypt-and-copy shortcut is
+intentionally not provided; plaintext disclosure remains an explicit palette
+action.
+
 ## Custody and transport
 
 The witness and dispatcher are short-lived. There is no clipboard observer.

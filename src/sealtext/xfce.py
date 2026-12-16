@@ -54,7 +54,7 @@ def import_public(path, pins):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="sealtext-xfce")
     commands = parser.add_subparsers(dest="action")
-    for action in ("compose", "copied", "dispatch"):
+    for action in ("compose", "copied", "clipboard", "dispatch"):
         commands.add_parser(action)
     for action in ("verify-local", "import-public"):
         command = commands.add_parser(action)
@@ -79,6 +79,12 @@ def main(argv=None):
             ], data)
         elif args.action == "compose":
             os.execl(COMPOSER, COMPOSER, "--copy")
+        elif args.action == "clipboard":
+            return selection_dispatcher.main([
+                "--composer", COMPOSER, "--actions", ACTIONS,
+                "--sealtext-cli", CLI, "--gpg", GPG, "--copy",
+                "--selection-reader", str(BIN / "sealtext-clipboard-read"),
+            ])
         else:
             return selection_dispatcher.main([
                 "--composer", COMPOSER, "--actions", ACTIONS, "--sealtext-cli", CLI,

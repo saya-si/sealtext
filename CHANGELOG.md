@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added explicit one-shot clipboard dispatch for ordinary text or exact Sealtext armor. It reuses the private selection classifier and transport, installs no clipboard monitor, and is suitable for a separate `Ctrl+Alt+E` binding.
+
 ## 0.1.0a1 — 2026-12-16
 
 - Added explicit Ctrl+E selection dispatch without clipboard monitoring: no live selection opens a blank shield, ordinary selected UTF-8 prefills the private composer, and one selected Sealtext object opens a one-shot recipient/action palette. A focused, visible AT-SPI text range beneath the active window supplies liveness while Wayland primary selection preserves agreeing exact bytes; cancellation uses a non-swallowable runtime boundary, unwinds both dispatcher and witness, drains separately-sessioned selection readers, and preserves one configured GnuPG executable through composition and Edit & reseal.

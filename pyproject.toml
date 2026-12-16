@@ -34,6 +34,7 @@ sealtext-compose = "sealtext.composer:main"
 sealtext-mediator = "sealtext.desktop_mediator:main"
 sealtext-dispatch = "sealtext.selection_dispatcher:main"
 sealtext-selection-witness = "sealtext.selection_witness:main"
+sealtext-clipboard-read = "sealtext.clipboard_reader:main"
 sealtext-actions = "sealtext.actions:main"
 sealtext-xfce = "sealtext.xfce:main"
 
