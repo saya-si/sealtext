@@ -32,9 +32,12 @@ SelectionCandidate = bytes still offered by a selection transport
 SelectionWitness   = one currently focused accessible text range
 ```
 
-`sealtext-selection-witness` requires one non-empty selection on a focused,
-visible, showing AT-SPI text object beneath the active top-level window. This
-rejects stale focus states retained by hidden or inactive application objects.
+`sealtext-selection-witness` first enumerates only active, visible AT-SPI
+top-level windows, then traverses those bounded subtrees for one non-empty
+selection on a focused, visible, showing text object. Inactive application
+trees are never recursively scanned. This rejects stale focus states retained
+by hidden or inactive objects and keeps invocation latency proportional to the
+active surface rather than the whole accessible desktop.
 Wayland primary selection is read only after that proof and is used only when
 its bytes agree exactly. If the primary selection is stale or
 disagrees—even only in line endings—the current accessible range is authoritative.
