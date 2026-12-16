@@ -15,7 +15,7 @@ from .keyring import list_certificates
 from .mediator import validate_ciphertext
 from .runtime import disable_core_dumps
 
-BIN = Path(__file__).resolve().parents[1] / "bin"
+BIN = Path(sys.prefix) / "bin"
 COMPOSER = str(BIN / "sealtext-compose")
 ACTIONS = str(BIN / "sealtext-actions")
 CLI = str(BIN / "sealtext")

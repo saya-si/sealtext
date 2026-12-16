@@ -35,6 +35,7 @@ sealtext-mediator = "sealtext.desktop_mediator:main"
 sealtext-dispatch = "sealtext.selection_dispatcher:main"
 sealtext-selection-witness = "sealtext.selection_witness:main"
 sealtext-actions = "sealtext.actions:main"
+sealtext-xfce = "sealtext.xfce:main"
 
 [project.urls]
 Homepage = "https://github.com/saya-si/sealtext"

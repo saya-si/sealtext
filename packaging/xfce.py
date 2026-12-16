@@ -1,6 +1,8 @@
 #!/usr/bin/python3 -I
 """Manage an isolated XFCE test install. Never edit input or GnuPG defaults."""
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -27,6 +29,96 @@ LAUNCHERS = {
 }
 
 
+BUNDLE = Path(__file__).resolve().parents[1]
+BASELINE = ROOT / ".custody.json"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def custody():
+    """Compare secret presence and configuration, never secret key bytes."""
+    home = Path(os.environ.get("GNUPGHOME") or Path.home() / ".gnupg")
+    if not home.is_absolute():
+        sys.exit("GNUPGHOME must be absolute")
+    records = []
+    config = []
+    if home.exists():
+        listing = subprocess.check_output([
+            "/usr/bin/gpg", "--no-options", "--batch", "--no-auto-check-trustdb",
+            "--with-colons", "--with-keygrip", "--with-subkey-fingerprint",
+            "--list-secret-keys",
+        ], timeout=30)
+        for line in listing.splitlines():
+            fields = line.split(b":")
+            if fields[0] in (b"sec", b"ssb"):
+                records.append((fields[0], fields[4], fields[14]))
+            elif fields[0] in (b"fpr", b"grp"):
+                records.append((fields[0], fields[9]))
+        # Exclude mutable GnuPG databases and agent state. Include nested
+        # configuration, file modes, symlink targets and private file metadata.
+        for directory, dirs, files in home.walk(on_error=raise_error):
+            for name in sorted(dirs + files):
+                path = directory / name
+                rel = path.relative_to(home)
+                info = path.lstat()
+                if rel.parts[0] in ("private-keys-v1.d", "openpgp-revocs.d", "secring.gpg"):
+                    records.append((os.fsencode(rel), str((info.st_mode, info.st_size,
+                                                           info.st_mtime_ns)).encode()))
+                elif path.is_symlink():
+                    config.append((str(rel), info.st_mode, os.readlink(path)))
+                elif path.is_file() and (len(rel.parts) > 1 or name.endswith((".conf", ".cfg"))
+                                         or name in ("options", "sshcontrol", "trustlist.txt", "common.conf")):
+                    config.append((str(rel), info.st_mode, digest(path.read_bytes())))
+    return {
+        "home": digest(os.fsencode(home)),
+        "secret_inventory": digest(repr(sorted(records)).encode()),
+        "config_tree": digest(json.dumps(sorted(config)).encode()),
+    }
+
+
+def raise_error(error):
+    raise error
+
+
+def wheel_path():
+    manifest = json.loads((BUNDLE / "manifest.json").read_text())
+    wheels = list(BUNDLE.glob("*.whl"))
+    if (len(wheels) != 1 or wheels[0].name != manifest["wheel"]
+            or wheels[0].is_symlink() or digest(wheels[0].read_bytes()) != manifest["wheel_sha256"]):
+        sys.exit("Bundled wheel failed SHA-256 verification")
+    return wheels[0]
+
+
+def verify():
+    wheel = wheel_path()
+    if not ENTRY.is_file() or ENTRY.read_text() != desktop():
+        sys.exit("Desktop entry missing or modified")
+    subprocess.run([BIN / "python", "-I", "-c", """
+from pathlib import Path
+import sys
+import zipfile
+import sealtext
+import sealtext.shield
+import sealtext.ciphertext_actions
+import pyatspi
+root = Path(sys.argv[1])
+package = Path(sealtext.__file__).resolve()
+if sys.prefix != str(root) or not package.is_relative_to(root):
+    sys.exit("Unexpected Sealtext installation")
+with zipfile.ZipFile(sys.argv[2]) as wheel:
+    for name in wheel.namelist():
+        if name.startswith("sealtext/") and not name.endswith("/"):
+            if (package.parents[1] / name).read_bytes() != wheel.read(name):
+                sys.exit("Installed module differs from wheel")
+""", ROOT, wheel], check=True)
+    for name in LAUNCHERS:
+        if not os.access(BIN / name, os.X_OK):
+            sys.exit("Missing launcher " + name)
+    print("Verified local wheel, venv, desktop libraries and launchers")
+
+
 def desktop():
     return f"""[Desktop Entry]
 Type=Application
@@ -51,24 +143,26 @@ def install():
         sys.exit("Use an absolute data directory and a simple home path without spaces")
     if os.path.lexists(ENTRY):
         sys.exit("Desktop entry already exists")
-    source = Path(__file__).resolve().parents[1] / "src/sealtext"
+    wheel = wheel_path()
     ROOT.mkdir(mode=0o700, parents=True)
-    OWNER.write_text(COMMAND)
-    BIN.mkdir()
-    package = ROOT / "sealtext"
-    package.mkdir()
-    for module in source.glob("*.py"):
-        shutil.copyfile(module, package / module.name)
-    for name, module in LAUNCHERS.items():
-        path = BIN / name
-        path.write_text(f"""#!/bin/sh
-export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH='{ROOT}'
-exec /usr/bin/python3 -P -c 'from sealtext.{module} import main; raise SystemExit(main())' "$@"
-""")
-        path.chmod(0o700)
-    ENTRY.parent.mkdir(parents=True, exist_ok=True)
-    with ENTRY.open("x") as stream:
-        stream.write(desktop())
+    created = False
+    try:
+        OWNER.write_text(COMMAND)
+        subprocess.run(["/usr/bin/python3", "-I", "-m", "venv", "--system-site-packages", ROOT],
+                       check=True)
+        subprocess.run([BIN / "python", "-I", "-m", "pip", "--isolated", "install",
+                        "--no-index", "--no-deps", "--no-cache-dir", "--ignore-installed", wheel],
+                       env=dict(os.environ, PIP_CONFIG_FILE=os.devnull), check=True)
+        ENTRY.parent.mkdir(parents=True, exist_ok=True)
+        with ENTRY.open("x") as stream:
+            created = True
+            stream.write(desktop())
+        verify()
+    except BaseException:
+        if created:
+            ENTRY.unlink(missing_ok=True)
+        shutil.rmtree(ROOT)
+        raise
     print(COMMAND)
 
 
@@ -125,18 +219,31 @@ def doctor():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("install", "enable", "disable", "uninstall", "doctor"))
+    parser.add_argument("action", choices=("install", "verify", "enable", "disable", "uninstall", "doctor"))
     action = parser.parse_args().action
     if action not in ("install", "doctor"):
         if ROOT.is_symlink() or not OWNER.is_file() or OWNER.read_text() != COMMAND:
             sys.exit("No managed Sealtext test installation")
-    if action == "uninstall":
-        disable()
-        if ENTRY.is_file() and ENTRY.read_text() == desktop():
-            ENTRY.unlink()
-        shutil.rmtree(ROOT)
-    else:
-        {"install": install, "doctor": doctor, "enable": enable, "disable": disable}[action]()
+    if action in ("enable", "disable", "doctor"):
+        return {"enable": enable, "disable": disable, "doctor": doctor}[action]()
+    before = custody()
+    if action == "verify" and json.loads(BASELINE.read_text()) != before:
+        sys.exit("GnuPG home, secret inventory or configuration changed since installation")
+    try:
+        if action == "install":
+            install()
+            BASELINE.write_text(json.dumps(before))
+        elif action == "verify":
+            verify()
+        else:
+            disable()
+            if ENTRY.is_file() and ENTRY.read_text() == desktop():
+                ENTRY.unlink()
+            shutil.rmtree(ROOT)
+    finally:
+        if custody() != before:
+            sys.exit("GnuPG home, secret inventory or configuration changed during " + action)
+    print("GnuPG secret inventory and configuration digests unchanged")
 
 
 if __name__ == "__main__":
