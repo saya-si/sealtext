@@ -78,15 +78,15 @@ echo '# Changed policy' >> "$GNUPGHOME/conf.d/local.conf"
 if ./verify; then exit 1; fi
 sed -i '$d' "$GNUPGHOME/conf.d/local.conf"
 ./verify
-if manage enable; then exit 1; fi
+if ./enable; then exit 1; fi
 test "$(shortcut -p "$alias_prop")" = existing
 shortcut -p "$alias_prop" -r
-manage enable
-manage enable
+./enable
+./enable
 test "$(shortcut -p "$prop")" = "$(command -v sealtext-xfce)"
 ./disable
 if shortcut -p "$prop"; then exit 1; fi
-manage enable
+./enable
 shortcut -p "$prop" -s replacement
 ./uninstall
 check_custody

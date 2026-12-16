@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as work:
             shutil.copytree(source / item, target)
         else:
             shutil.copyfile(source / item, target)
-    for action in ("install", "verify", "disable", "uninstall"):
+    for action in ("install", "verify", "enable", "disable", "uninstall"):
         (output / action).write_text(
             '#!/bin/sh\nset -eu\ncd -- "$(dirname -- "$0")"\n'
             f'exec /usr/bin/python3 -I packaging/xfce.py {action} "$@"\n'

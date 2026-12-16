@@ -103,14 +103,22 @@ chooser still offers all eligible local identities.
 ## Invoke and reverse
 
 ```sh
-./packaging/xfce.py enable
+./enable
 ```
 
-Opt in only if willing to intercept application-local Ctrl+E. The installer
-checks XFCE command and window-manager properties, including modifier
-aliases, and refuses conflicts. It requires active custom shortcuts. If
-unavailable, use the menu or choose a free key in Keyboard → Application
-Shortcuts for the printed executable. Manually assigned keys stay yours.
+Installation deliberately does not claim a global shortcut. Run `./enable`
+explicitly after `./verify`. It binds Ctrl+E to the bare `sealtext-xfce`
+dispatcher, not to the `compose` subcommand: no selection opens a blank shield,
+selected ordinary text enters the private shield exactly, and selected
+Sealtext armor opens the one-shot action palette. The `compose` and `copied`
+subcommands remain useful manual actions, but assigning `compose` directly to
+Ctrl+E bypasses selection-aware dispatch.
+
+Opt in only if willing to intercept application-local Ctrl+E. The manager
+checks XFCE command and window-manager properties, including modifier aliases,
+and refuses conflicts. It requires active custom shortcuts. If unavailable,
+use the menu or choose a free key in Keyboard → Application Shortcuts for the
+printed bare `sealtext-xfce` executable. Manually assigned keys stay yours.
 
 * Ctrl+E invokes [live selection dispatch](selection-dispatch.md). Check blank,
   selected draft and exact ciphertext cases. A stale selection must never
