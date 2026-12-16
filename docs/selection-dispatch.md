@@ -32,9 +32,11 @@ SelectionCandidate = bytes still offered by a selection transport
 SelectionWitness   = one currently focused accessible text range
 ```
 
-`sealtext-selection-witness` requires one non-empty selection on a focused
-AT-SPI text object. Wayland primary selection is read only after that proof and
-is used only when its bytes agree exactly. If the primary selection is stale or
+`sealtext-selection-witness` requires one non-empty selection on a focused,
+visible, showing AT-SPI text object beneath the active top-level window. This
+rejects stale focus states retained by hidden or inactive application objects.
+Wayland primary selection is read only after that proof and is used only when
+its bytes agree exactly. If the primary selection is stale or
 disagrees—even only in line endings—the current accessible range is authoritative.
 If no unique focused range can be proved, the witness emits no
 bytes and Ctrl+E opens a blank composer.
@@ -46,7 +48,8 @@ backend may provide a stronger witness for applications that do not.
 ## Custody and transport
 
 The witness and dispatcher are short-lived. There is no clipboard observer.
-Selected bytes are:
+SIGINT/SIGTERM unwind the witness normally so a separately-sessioned primary
+reader and all of its descendants are drained before exit. Selected bytes are:
 
 - bounded to 128 KiB;
 - never placed in argv or environment variables;

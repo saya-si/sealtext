@@ -10,13 +10,63 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import signal
 import sys
 from collections.abc import Sequence
+from contextlib import contextmanager
 from pathlib import Path
+from types import FrameType
+from typing import Iterator
 
 from .core import PlatformError
 from .runtime import disable_core_dumps
 from .selection_dispatcher import DEFAULT_TIMEOUT, MAX_SELECTION, read_selection
+
+
+class SelectionWitnessInterrupted(Exception):
+    """The outer dispatcher cancelled this bounded selection witness."""
+
+
+def _raise_interrupted(_number: int, _frame: FrameType | None) -> None:
+    raise SelectionWitnessInterrupted
+
+
+@contextmanager
+def termination_boundary() -> Iterator[None]:
+    """Turn SIGINT/SIGTERM into normal unwinding so nested readers drain."""
+    previous = {
+        number: signal.getsignal(number)
+        for number in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        for number in previous:
+            signal.signal(number, _raise_interrupted)
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def live_selection_candidate(
+    *,
+    focused: bool,
+    active_ancestor: bool,
+    showing: bool,
+    visible: bool,
+    defunct: bool,
+    protected: bool,
+    password: bool,
+) -> bool:
+    """Require one selection-bearing object in the active visible focus chain."""
+    return (
+        focused
+        and active_ancestor
+        and showing
+        and visible
+        and not defunct
+        and not protected
+        and not password
+    )
 
 
 def choose_witness_bytes(accessible_text: str, primary: bytes) -> bytes | None:
@@ -81,14 +131,20 @@ def focused_selection(*, maximum_nodes: int = 4096) -> str | None:
         return None
 
     selections: list[str] = []
-    stack = [desktop]
+    # STATE_ACTIVE normally belongs to a top-level window rather than its text
+    # child. Carry that authority down the ancestry chain. A stale hidden object
+    # may remain STATE_FOCUSED after its window loses activation; it is not live.
+    stack = [(desktop, False)]
     visited = 0
     while stack and visited < maximum_nodes:
-        obj = stack.pop()
+        obj, active_ancestor = stack.pop()
         visited += 1
         try:
             state = obj.getState()
+            chain_active = active_ancestor or state.contains(pyatspi.STATE_ACTIVE)
             is_focused = state.contains(pyatspi.STATE_FOCUSED)
+            is_showing = state.contains(pyatspi.STATE_SHOWING)
+            is_visible = state.contains(pyatspi.STATE_VISIBLE)
             is_defunct = state.contains(pyatspi.STATE_DEFUNCT)
             protected_state = getattr(pyatspi, "STATE_PROTECTED", None)
             is_protected = bool(
@@ -100,7 +156,15 @@ def focused_selection(*, maximum_nodes: int = 4096) -> str | None:
             )
         except Exception:
             continue
-        if is_focused and not is_defunct and not is_protected and not is_password:
+        if live_selection_candidate(
+            focused=is_focused,
+            active_ancestor=chain_active,
+            showing=is_showing,
+            visible=is_visible,
+            defunct=is_defunct,
+            protected=is_protected,
+            password=is_password,
+        ):
             try:
                 text = obj.queryText()
                 count = text.getNSelections()
@@ -124,7 +188,7 @@ def focused_selection(*, maximum_nodes: int = 4096) -> str | None:
             for index in range(count - 1, -1, -1):
                 child = obj.getChildAtIndex(index)
                 if child is not None:
-                    stack.append(child)
+                    stack.append((child, chain_active))
         except Exception:
             continue
 
@@ -154,30 +218,31 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        disable_core_dumps()
-    except PlatformError:
+        with termination_boundary():
+            disable_core_dumps()
+            selected = focused_selection(maximum_nodes=args.maximum_nodes)
+            if selected is None:
+                return 1
+            primary = b""
+            if args.primary_reader:
+                primary = read_selection(
+                    args.primary_reader,
+                    "--primary",
+                    "--no-newline",
+                    timeout=args.timeout,
+                )
+            data = choose_witness_bytes(selected, primary)
+            if data is None:
+                return 1
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            return 0
+    except SelectionWitnessInterrupted:
+        # The outer dispatcher owns the witness process group. Normal unwinding
+        # above ensures a separately-sessioned primary reader is also drained.
+        return 130
+    except (OSError, PlatformError):
         return 3
-
-    selected = focused_selection(maximum_nodes=args.maximum_nodes)
-    if selected is None:
-        return 1
-    primary = b""
-    if args.primary_reader:
-        primary = read_selection(
-            args.primary_reader,
-            "--primary",
-            "--no-newline",
-            timeout=args.timeout,
-        )
-    data = choose_witness_bytes(selected, primary)
-    if data is None:
-        return 1
-    try:
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.flush()
-    except OSError:
-        return 3
-    return 0
 
 
 if __name__ == "__main__":
