@@ -16,6 +16,8 @@ def git(*args):
     return subprocess.check_output(["git", *args])
 
 
+# Wheel ZIP entries record file modes. Normalize the builder umask too.
+os.umask(0o022)
 commit = git("rev-parse", "HEAD").decode().strip()
 epoch = git("show", "-s", "--format=%ct", commit).decode().strip()
 with tempfile.TemporaryDirectory() as work:

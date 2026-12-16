@@ -1,44 +1,25 @@
 #!/bin/bash
 set -euo pipefail
 export HOME=$(mktemp -d)
-git config --global --add safe.directory "$PWD"
 export XDG_DATA_HOME=$HOME/data XDG_CONFIG_HOME=$HOME/config
 export XDG_RUNTIME_DIR=$HOME/runtime
 mkdir -m700 "$XDG_RUNTIME_DIR"
 unset WAYLAND_DISPLAY PYTHONPATH
 dbus-update-activation-environment HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR
-packaging/bundle > sealtext-test.tar
-sha256sum sealtext-test.tar > sealtext-test.tar.sha256
-packaging/bundle > "$HOME/two.tar"
-cmp sealtext-test.tar "$HOME/two.tar"
+sha256sum -c sealtext-test.tar.sha256
+commit=$(git -c safe.directory="$PWD" rev-parse HEAD)
 tar xf sealtext-test.tar -C "$HOME"
 cd "$HOME/sealtext-test"
-manage() { ./packaging/xfce.py "$@"; }
-shortcut() { xfconf-query -c xfce4-keyboard-shortcuts "$@"; }
-prop='/commands/custom/<Primary>e'
-alias_prop='/xfwm4/custom/<Control>E'
-shortcut -p /commands/custom/override -n -t bool -s true
-shortcut -p "$alias_prop" -n -t string -s existing
-manage install
-export PATH="$HOME/.local/opt/sealtext-test/bin:$PATH"
-manage doctor
-if manage enable; then exit 1; fi
-test "$(shortcut -p "$alias_prop")" = existing
-shortcut -p "$alias_prop" -r
-manage enable
-manage enable
-test "$(shortcut -p "$prop")" = "$(command -v sealtext-xfce)"
-manage disable
-if shortcut -p "$prop"; then exit 1; fi
-manage enable
-shortcut -p "$prop" -s replacement
-manage uninstall
-test "$(shortcut -p "$prop")" = replacement
-test ! -e "$XDG_DATA_HOME/applications/si.saya.SealtextTest.desktop"
-test ! -e "$HOME/.local/opt/sealtext-test"
-manage install
-sealtext-compose --help
-sealtext-actions --help
+test ! -e src
+python3 - "$commit" <<'PYTHON'
+import hashlib, json, pathlib, sys
+manifest = json.loads(pathlib.Path("manifest.json").read_text())
+assert manifest["source_commit"] == sys.argv[1]
+wheel, = pathlib.Path(".").glob("*-py3-none-any.whl")
+assert wheel.name == manifest["wheel"]
+assert hashlib.sha256(wheel.read_bytes()).hexdigest() == manifest["wheel_sha256"]
+assert manifest["owned_paths"] and "python3-venv" in manifest["debian_dependencies"]
+PYTHON
 
 # The two disposable homes exchange only public exports.
 for who in flow debian; do
@@ -50,6 +31,66 @@ for who in flow debian; do
     gpg --with-colons --with-subkey-fingerprint --list-keys | awk -F: '$1=="fpr"{print $10}' > "$who.pins"
     gpg --export "$primary" > "$who.pub"
 done
+
+# Independently compare both homes through installs, public imports and removal.
+for who in flow debian; do
+    mkdir "$HOME/$who/conf.d"
+    echo '# Existing local policy' > "$HOME/$who/conf.d/local.conf"
+    echo '# Existing agent config' > "$HOME/$who/gpg-agent.conf"
+done
+inventory() {
+    for who in flow debian; do
+        GNUPGHOME=$HOME/$who gpg --no-options --with-colons --with-keygrip \
+            --with-subkey-fingerprint --list-secret-keys |
+            awk -F: '$1=="sec" || $1=="ssb"{print $1,$5,$15} $1=="fpr" || $1=="grp"{print $1,$10}' |
+            LC_ALL=C sort | sha256sum
+        find "$HOME/$who" -type f -name '*.conf' -print0 | sort -z | xargs -0 sha256sum | sha256sum
+    done
+}
+inventory > "$HOME/before"
+check_custody() { inventory > "$HOME/after"; cmp "$HOME/before" "$HOME/after"; }
+wheel=$(echo ./*.whl)
+cp "$wheel" "$HOME/original"
+printf x >> "$wheel"
+if ./install; then exit 1; fi
+test ! -e "$HOME/.local/opt/sealtext-test"
+cp "$HOME/original" "$wheel"
+manage() { ./packaging/xfce.py "$@"; }
+shortcut() { xfconf-query -c xfce4-keyboard-shortcuts "$@"; }
+prop='/commands/custom/<Primary>e'
+alias_prop='/xfwm4/custom/<Control>E'
+shortcut -p /commands/custom/override -n -t bool -s true
+shortcut -p "$alias_prop" -n -t string -s existing
+./install
+./verify
+check_custody
+export PATH="$HOME/.local/opt/sealtext-test/bin:$PATH"
+manage doctor
+echo '# Changed policy' >> "$GNUPGHOME/conf.d/local.conf"
+if ./verify; then exit 1; fi
+sed -i '$d' "$GNUPGHOME/conf.d/local.conf"
+./verify
+if manage enable; then exit 1; fi
+test "$(shortcut -p "$alias_prop")" = existing
+shortcut -p "$alias_prop" -r
+manage enable
+manage enable
+test "$(shortcut -p "$prop")" = "$(command -v sealtext-xfce)"
+./disable
+if shortcut -p "$prop"; then exit 1; fi
+manage enable
+shortcut -p "$prop" -s replacement
+./uninstall
+check_custody
+test "$(shortcut -p "$prop")" = replacement
+test ! -e "$XDG_DATA_HOME/applications/si.saya.SealtextTest.desktop"
+test ! -e "$HOME/.local/opt/sealtext-test"
+./install
+./verify
+check_custody
+sealtext-compose --help
+sealtext-actions --help
+
 mapfile -t flow < flow.pins
 mapfile -t debian < debian.pins
 sealtext-xfce verify-local "${debian[@]}"
@@ -78,5 +119,7 @@ xclip -selection clipboard -out | cmp inbound -
 printf 'unrelated' | xclip -selection clipboard -in
 if timeout 3 sealtext-xfce copied; then exit 1; else test "$?" = 3; fi
 test "$(xclip -selection clipboard -out)" = unrelated
-manage uninstall
+./verify
+./uninstall
+check_custody
 GNUPGHOME=$HOME/debian gpg --list-secret-keys "${debian[0]}"

@@ -146,9 +146,16 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates git gnupg python3-pyside6.qtwidgets python3-pyside6.qttest python3-pyatspi xfconf libxfconf-0-3 \
-            procps xclip xvfb xauth dbus-daemon
+            procps xclip xvfb xauth dbus-daemon python3-build python3-wheel python3-setuptools python3-venv
       - uses: actions/checkout@v4
-      - name: Rebuild and exercise the installed bundle without Fcitx
+      - name: Build once for distribution and independently reproduce
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          packaging/bundle > sealtext-test.tar
+          sha256sum sealtext-test.tar > sealtext-test.tar.sha256
+          (umask 077; packaging/bundle > /tmp/rebuild.tar)
+          cmp sealtext-test.tar /tmp/rebuild.tar
+      - name: Exercise the distribution archive without Fcitx
         run: |
           xvfb-run -a dbus-run-session -- packaging/test-debian
       - name: Exercise Qt, clipboard, keyring and selection guards
@@ -157,11 +164,18 @@ jobs:
         run: |
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential cmake fcitx5 libfcitx5core-dev python3-gi gir1.2-glib-2.0
-          cmake -S adapters/fcitx5-return -B build/return \
+          tar xf sealtext-test.tar -C /tmp
+          cmake -S /tmp/sealtext-test/adapters/fcitx5-return -B build/return \
             -DCMAKE_INSTALL_PREFIX=/tmp/return -DCMAKE_INSTALL_LIBDIR=lib
           cmake --build build/return -j2
           cmake --install build/return
-          PYTHONPATH=src python3 adapters/fcitx5-return/smoke.py /tmp/return
+          cd /tmp/sealtext-test
+          ./install
+          "$HOME/.local/opt/sealtext-test/bin/python" adapters/fcitx5-return/smoke.py /tmp/return
+          ./verify
+          ./uninstall
+      - name: Confirm tested archive before upload
+        run: sha256sum -c sealtext-test.tar.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: sealtext-debian13-xfce
