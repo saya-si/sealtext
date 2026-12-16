@@ -231,6 +231,19 @@ class ComposerSupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.closed, [False])
         self.assertFalse(supervisor.active)
 
+    async def test_stale_commit_reports_failure_without_retry(self):
+        composer = self.script(f"import sys; sys.stdout.buffer.write({armored_envelope()!r})\n")
+        session = FakeReturnSession(commit_result=False)
+        supervisor = ComposerSupervisor(MediatorSettings(
+            str(composer), None, None, "", None, fcitx_broker=str(self.root / "return.sock")
+        ))
+        with patch.object(desktop_mediator.FcitxReturnSession, "try_begin",
+                          new=AsyncMock(return_value=session)):
+            self.assertTrue(await supervisor.activate(activation()))
+            self.assertFalse(await supervisor.wait_task)
+        self.assertEqual(session.commits, [armored_envelope()])
+        self.assertEqual(session.closed, [True])
+
     async def test_invalid_direct_result_never_commits_and_cancels_capability(self) -> None:
         composer = self.script("import sys; sys.stdout.buffer.write(b'not armor')\n")
         session = FakeReturnSession()

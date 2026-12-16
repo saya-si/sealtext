@@ -75,14 +75,14 @@ class ComposerSupervisor:
     def __init__(self, settings: MediatorSettings) -> None:
         self.settings = settings
         self.process: asyncio.subprocess.Process | None = None
-        self.wait_task: asyncio.Task[None] | None = None
+        self.wait_task: asyncio.Task[bool] | None = None
         self.return_session: FcitxReturnSession | None = None
         self._lock = asyncio.Lock()
         self._stopping = False
 
     @property
     def active(self) -> bool:
-        return self.process is not None and self.process.returncode is None
+        return self.wait_task is not None
 
     async def activate(self, activation: ShortcutActivation) -> bool:
         async with self._lock:
@@ -179,7 +179,7 @@ class ComposerSupervisor:
         self,
         process: asyncio.subprocess.Process,
         session: FcitxReturnSession | None,
-    ) -> None:
+    ) -> bool:
         committed = False
         clean_exit = False
         try:
@@ -212,6 +212,7 @@ class ComposerSupervisor:
                     self.process = None
                     self.return_session = None
                     self.wait_task = None
+        return clean_exit and (session is None or committed)
 
     @staticmethod
     def _group_exists(group: int) -> bool:

@@ -61,7 +61,10 @@ async def direct(socket):
     ))
     try:
         await supervisor.activate(ShortcutActivation("", "", 0, None, {}))
-        await supervisor.wait_task
+        if not await supervisor.wait_task:
+            print("Return unconfirmed. Check the target before retrying with compose.", file=sys.stderr)
+            return 1
+        return 0
     finally:
         await supervisor.stop()
 
@@ -96,7 +99,7 @@ def main(argv=None):
         elif args.action == "compose":
             os.execl(COMPOSER, COMPOSER, "--copy")
         elif args.action == "direct":
-            asyncio.run(direct(args.socket))
+            return asyncio.run(direct(args.socket))
         else:
             return selection_dispatcher.main([
                 "--composer", COMPOSER, "--actions", ACTIONS, "--sealtext-cli", CLI,

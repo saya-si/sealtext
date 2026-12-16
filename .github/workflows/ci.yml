@@ -142,7 +142,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates git gnupg python3-pyside6.qtwidgets python3-pyatspi xfconf libxfconf-0-3 \
+            ca-certificates git gnupg python3-pyside6.qtwidgets python3-pyside6.qttest python3-pyatspi xfconf libxfconf-0-3 \
             procps xclip xvfb xauth dbus-daemon
       - uses: actions/checkout@v4
       - name: Rebuild and exercise the installed bundle without Fcitx
