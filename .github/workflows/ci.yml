@@ -44,7 +44,7 @@ jobs:
 
   gpg-2-4-4:
     runs-on: ubuntu-latest
-    container: ubuntu:24.04
+    container: mirror.gcr.io/library/ubuntu:24.04
     steps:
       - name: Install compatibility runtime
         run: |
@@ -133,3 +133,39 @@ jobs:
           tests.test_selection_witness
           tests.test_signal_relay
           -v
+
+  xfce-debian-13:
+    runs-on: ubuntu-latest
+    container:
+      image: mirror.gcr.io/library/debian:13
+      # Reap orphaned descendants so process-group drain tests observe exit.
+      options: --init
+    steps:
+      - name: Install desktop test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git gnupg python3-pyside6.qtwidgets python3-pyside6.qttest python3-pyatspi xfconf libxfconf-0-3 \
+            procps xclip xvfb xauth dbus-daemon python3-build python3-wheel python3-setuptools python3-venv
+      - uses: actions/checkout@v4
+      - name: Build once for distribution and independently reproduce
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          packaging/bundle > sealtext-test.tar
+          sha256sum sealtext-test.tar > sealtext-test.tar.sha256
+          (umask 077; packaging/bundle > /tmp/rebuild.tar)
+          cmp sealtext-test.tar /tmp/rebuild.tar
+      - name: Exercise the distribution archive
+        run: |
+          xvfb-run -a dbus-run-session -- packaging/test-debian
+      - name: Exercise Qt, clipboard, keyring and selection guards
+        run: PYTHONPATH=src QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+      - name: Confirm tested archive before upload
+        run: sha256sum -c sealtext-test.tar.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealtext-debian13-xfce
+          if-no-files-found: error
+          path: |
+            sealtext-test.tar
+            sealtext-test.tar.sha256

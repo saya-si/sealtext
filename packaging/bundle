@@ -1,0 +1,69 @@
+#!/usr/bin/python3 -I
+"""Build a Debian 13 test archive from a single committed tree on stdout."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+# Wheel ZIP entries record file modes. Normalize the builder umask too.
+os.umask(0o022)
+commit = git("rev-parse", "HEAD").decode().strip()
+epoch = git("show", "-s", "--format=%ct", commit).decode().strip()
+with tempfile.TemporaryDirectory() as work:
+    source = Path(work) / "source"
+    output = Path(work) / "sealtext-test"
+    output.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(git("archive", commit))) as archive:
+        archive.extractall(source, filter="data")
+    env = dict(os.environ, SOURCE_DATE_EPOCH=epoch, TZ="UTC", PYTHONHASHSEED="0",
+               PYTHONNOUSERSITE="1", PIP_NO_INDEX="1")
+    env.pop("PYTHONPATH", None)
+    subprocess.run([sys.executable, "-m", "build", "--no-isolation", "--wheel",
+                    "--outdir", output], cwd=source, env=env, stdout=sys.stderr, check=True)
+    wheel, = output.glob("*-py3-none-any.whl")
+    for item in ("LICENSE", "README.md", "docs", "packaging/xfce.py"):
+        target = output / item
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if (source / item).is_dir():
+            shutil.copytree(source / item, target)
+        else:
+            shutil.copyfile(source / item, target)
+    for action in ("install", "verify", "enable", "disable", "uninstall"):
+        (output / action).write_text(
+            '#!/bin/sh\nset -eu\ncd -- "$(dirname -- "$0")"\n'
+            f'exec /usr/bin/python3 -I packaging/xfce.py {action} "$@"\n'
+        )
+        (output / action).chmod(0o755)
+    (output / "packaging/xfce.py").chmod(0o755)
+    manifest = {
+        "source_commit": commit,
+        "wheel": wheel.name,
+        "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+        "debian_dependencies": [
+            "gnupg", "python3-venv", "python3-pyside6.qtwidgets", "python3-pyatspi",
+            "xfconf", "libxfconf-0-3", "procps", "xclip",
+        ],
+        "optional_dependencies": {
+            "wayland": ["wl-clipboard"],
+        },
+        "owned_paths": [
+            "$HOME/.local/opt/sealtext-test/",
+            "${XDG_DATA_HOME:-$HOME/.local/share}/applications/si.saya.SealtextTest.desktop",
+        ],
+        "optional_shortcut": "xfce4-keyboard-shortcuts:/commands/custom/<Primary>e",
+    }
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    subprocess.run(["tar", "--format=gnu", "--sort=name", "--mtime=@" + epoch,
+                    "--owner=0", "--group=0", "--numeric-owner", "--mode=u+rwX,go+rX,go-w",
+                    "-cf", "-", output.name], cwd=work, check=True)

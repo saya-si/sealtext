@@ -2,6 +2,8 @@
 
 **Portable signed, recipient-encrypted text for arbitrary storage and UI contexts.**
 
+[Debian 13 XFCE test bundle and acceptance checks](docs/debian-xfce.md)
+
 Sealtext treats ciphertext as a composable text type rather than as content trapped inside a particular vault application. A sealed object can live in a Grist cell, file, email, issue, note, database field, clipboard, QR code, or any other carrier that preserves text.
 
 ```text
@@ -37,7 +39,7 @@ The command-line core establishes the cryptographic semantics. Desktop adapters 
 - **carry / forward** — move the exact ciphertext without decrypting it;
 - **grant / rekey** — decrypt locally and create a new signed object for a changed recipient set.
 
-The optional [explicit Ctrl+E dispatcher](docs/selection-dispatch.md) reads one live selection only after invocation and does not monitor clipboard history. Fcitx remains an optional precision-return backend rather than a dependency. The portable core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
+The optional [explicit Ctrl+E dispatcher](docs/selection-dispatch.md) reads one live selection only after invocation and does not monitor clipboard history. This alpha returns ciphertext through an explicit clipboard action; direct input-context return is withheld pending an authenticated capability boundary. The portable core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
 
 ## Two different authority classes
 
