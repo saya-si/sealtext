@@ -49,7 +49,11 @@ The installer checks the wheel digest before creating the dedicated venv
 at ~/.local/opt/sealtext-test. Pip uses --no-index and --no-deps. The venv
 uses system site packages for Debian Qt and AT-SPI. No shell profile changes
 are required. Verification compares installed modules with the local wheel,
-loads desktop libraries and checks the launchers and desktop entry.
+loads desktop libraries and checks the desktop entry. It compares all seven
+console launchers with SHA-256 hashes captured immediately after pip
+generated them. The hashes include the installation-specific interpreter
+path. This detects drift while the local baseline remains trustworthy.
+Reinstall from a trusted archive if the baseline is missing or suspect.
 
 The PATH change lasts for this shell. Menu and shortcut commands use absolute
 paths. Doctor reports session and display indicators, XFCE settings daemon and

@@ -24,6 +24,7 @@ LAUNCHERS = (
     "sealtext-dispatch", "sealtext-xfce", "sealtext-mediator",
 )
 BUNDLE = Path(__file__).resolve().parents[1]
+LAUNCHER_HASHES = ROOT / ".launcher-sha256.json"
 BASELINE = ROOT / ".custody.json"
 
 
@@ -52,9 +53,9 @@ def custody():
                 records.append((fields[0], fields[9]))
         # Exclude mutable GnuPG databases and agent state. Include nested
         # configuration, file modes, symlink targets and private file metadata.
-        for directory, dirs, files in home.walk(on_error=raise_error):
+        for directory, dirs, files in os.walk(home, onerror=raise_error, followlinks=False):
             for name in sorted(dirs + files):
-                path = directory / name
+                path = Path(directory) / name
                 rel = path.relative_to(home)
                 info = path.lstat()
                 if rel.parts[0] in ("private-keys-v1.d", "openpgp-revocs.d", "secring.gpg"):
@@ -87,8 +88,23 @@ def wheel_path():
     return wheels[0]
 
 
+def launcher_hashes():
+    # Pip writes the absolute venv interpreter into each generated script.
+    hashes = {}
+    for name in LAUNCHERS:
+        path = BIN / name
+        if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+            sys.exit("Missing or invalid launcher " + name)
+        hashes[name] = digest(path.read_bytes())
+    return hashes
+
+
 def verify():
     wheel = wheel_path()
+    if LAUNCHER_HASHES.is_symlink() or not LAUNCHER_HASHES.is_file():
+        sys.exit("Missing launcher hash baseline")
+    if json.loads(LAUNCHER_HASHES.read_text()) != launcher_hashes():
+        sys.exit("Installed console launcher differs from installation")
     if not ENTRY.is_file() or ENTRY.read_text() != desktop():
         sys.exit("Desktop entry missing or modified")
     subprocess.run([BIN / "python", "-I", "-c", """
@@ -109,9 +125,6 @@ import sealtext.shield
 import sealtext.ciphertext_actions
 import pyatspi
 """, ROOT, wheel], check=True)
-    for name in LAUNCHERS:
-        if not os.access(BIN / name, os.X_OK):
-            sys.exit("Missing launcher " + name)
     print("Verified local wheel, venv, desktop libraries and launchers")
 
 
@@ -149,6 +162,7 @@ def install():
         subprocess.run([BIN / "python", "-I", "-m", "pip", "--isolated", "install",
                         "--no-index", "--no-deps", "--no-cache-dir", "--ignore-installed", wheel],
                        env=dict(os.environ, PIP_CONFIG_FILE=os.devnull), check=True)
+        LAUNCHER_HASHES.write_text(json.dumps(launcher_hashes(), sort_keys=True))
         ENTRY.parent.mkdir(parents=True, exist_ok=True)
         with ENTRY.open("x") as stream:
             created = True

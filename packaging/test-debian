@@ -66,6 +66,14 @@ shortcut -p "$alias_prop" -n -t string -s existing
 check_custody
 export PATH="$HOME/.local/opt/sealtext-test/bin:$PATH"
 manage doctor
+# A modified launcher can still be executable. Verification must never run it.
+launcher=$(command -v sealtext-xfce)
+cp "$launcher" "$HOME/original-launcher"
+printf '\n# modified\n' >> "$launcher"
+test -x "$launcher"
+if ./verify; then exit 1; fi
+cp "$HOME/original-launcher" "$launcher"
+./verify
 echo '# Changed policy' >> "$GNUPGHOME/conf.d/local.conf"
 if ./verify; then exit 1; fi
 sed -i '$d' "$GNUPGHOME/conf.d/local.conf"
