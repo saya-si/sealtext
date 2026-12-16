@@ -44,7 +44,7 @@ jobs:
 
   gpg-2-4-4:
     runs-on: ubuntu-latest
-    container: ubuntu:24.04
+    container: mirror.gcr.io/library/ubuntu:24.04
     steps:
       - name: Install compatibility runtime
         run: |
@@ -137,7 +137,7 @@ jobs:
   xfce-debian-13:
     runs-on: ubuntu-latest
     container:
-      image: debian:13
+      image: mirror.gcr.io/library/debian:13
       # Reap orphaned descendants so process-group drain tests observe exit.
       options: --init
     steps:
