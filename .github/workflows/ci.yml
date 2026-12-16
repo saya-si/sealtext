@@ -97,10 +97,16 @@ jobs:
           python-version: "3.12"
       - name: Install package and Qt6 adapter dependency
         run: python -m pip install '.[desktop]'
-      - name: Exercise recognition and offscreen Qt interaction
+      - name: Exercise explicit selection and offscreen ciphertext actions
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m unittest tests.test_recognition tests.test_clipboard_recognizer -v
+        run: >-
+          python -m unittest
+          tests.test_recognition
+          tests.test_selection_dispatcher
+          tests.test_selection_witness
+          tests.test_ciphertext_actions
+          -v
 
   mediator:
     runs-on: ubuntu-latest
@@ -123,5 +129,7 @@ jobs:
           tests.test_portal_shortcuts
           tests.test_desktop_entry
           tests.test_desktop_mediator
+          tests.test_selection_dispatcher
+          tests.test_selection_witness
           tests.test_signal_relay
           -v

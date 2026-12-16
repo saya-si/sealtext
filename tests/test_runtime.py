@@ -6,10 +6,16 @@ import sys
 import unittest
 from pathlib import Path
 
+from sealtext.runtime import TerminationRequested
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_termination_request_bypasses_ordinary_provider_exceptions(self) -> None:
+        self.assertTrue(issubclass(TerminationRequested, BaseException))
+        self.assertFalse(issubclass(TerminationRequested, Exception))
+
     def run_code(self, code: str) -> subprocess.CompletedProcess[bytes]:
         env = os.environ.copy()
         env["PYTHONPATH"] = str(ROOT / "src")

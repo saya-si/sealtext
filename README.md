@@ -30,14 +30,14 @@ The storage layer remains responsible for availability and synchronization. It n
 
 The command-line core establishes the cryptographic semantics. Desktop adapters can expose them as ordinary computer-use operations:
 
-- **type-ciphertext** — seal selected plaintext and replace it with portable ciphertext;
+- **type-ciphertext** — import selected plaintext into a private shield and produce portable ciphertext; exact source replacement additionally requires a retained target backend;
 - **read-ciphertext** — verify selected ciphertext and reveal it transiently;
 - **copy-ciphertext-as-plaintext** — explicit degraded mode for applications that cannot accept direct insertion;
 - **use-ciphertext** — pass verified plaintext directly to a local sink, input field, process, or constrained broker;
 - **carry / forward** — move the exact ciphertext without decrypting it;
 - **grant / rekey** — decrypt locally and create a new signed object for a changed recipient set.
 
-Optional Fcitx5/Wayland and Qt6 interaction adapters are developed outside the portable core. The core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
+The optional [explicit Ctrl+E dispatcher](docs/selection-dispatch.md) reads one live selection only after invocation and does not monitor clipboard history. Fcitx remains an optional precision-return backend rather than a dependency. The portable core deliberately has no web application, server, database, network listener, or custom cryptographic algorithm.
 
 ## Two different authority classes
 
@@ -164,11 +164,14 @@ UIDs remain labels while full primary fingerprints select authority.
 ## IME-independent global invocation
 
 The optional [desktop mediator](docs/mediator.md) registers **Shielded Compose**
-through the XDG GlobalShortcuts portal. It launches the same two-stage private
-shield without requiring Fcitx and initially returns only through explicit
-ciphertext clipboard delivery. A pure transaction model already defines the
-stricter context revalidation required by later Fcitx or accessibility insertion
-backends.
+through the XDG GlobalShortcuts portal. Its configured command may be either the
+composer directly or the [explicit selection dispatcher](docs/selection-dispatch.md):
+no live selection opens a blank shield, ordinary selected text prefills the
+private shield, and one selected Sealtext object opens explicit ciphertext
+actions, including verified reveal, explicit plaintext copy, and edit into a
+fresh private composer. Neither path requires Fcitx or a clipboard watcher. Ciphertext clipboard
+delivery remains the portable return mode until an originating editable target
+is retained and revalidated.
 
 ```sh
 python3 -m pip install '.[mediator]'
@@ -271,7 +274,7 @@ dependencies only.
 ## Roadmap
 
 - add rekey/grant with explicit provenance and supersession;
-- build an Fcitx5 adapter for selection replacement, transient reveal, and direct commit;
+- add retained AT-SPI/Fcitx editable-target brokers for revalidated in-place replacement;
 - define a capability-only local broker protocol;
 - extend storage adapters without making storage cryptographically trusted;
 - perform clean-machine key recovery and independent security review.

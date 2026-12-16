@@ -1,18 +1,20 @@
-#!/usr/bin/python3
-"""Recognize copied Sealtext and offer explicit local consumption actions.
+"""Offer explicit local actions for one exact selected Sealtext object.
 
-The service never intercepts Ctrl+C. It observes the resulting clipboard,
-ignores non-Sealtext payloads immediately, and does not decrypt automatically.
+The process receives one ciphertext on standard input after an explicit Ctrl+E
+selection dispatch. It never observes clipboard changes or decrypts without a
+second explicit user action.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
+import secrets
 import signal
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,13 +43,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sealtext.core import PlatformError
-from sealtext.runtime import disable_core_dumps
+from .core import PlatformError
+from .runtime import disable_core_dumps
+from .signal_relay import ShutdownSignalRelay
 
 MAX_CIPHERTEXT = 128 * 1024
 MAX_PLAINTEXT = 64 * 1024
 REVEAL_MS = 10_000
 COPY_MS = 15_000
+_CLIPBOARD_LEASE_MIME = "application/x-sealtext-clipboard-lease"
 BEGIN = b"-----BEGIN PGP MESSAGE-----"
 END = b"-----END PGP MESSAGE-----"
 
@@ -57,7 +61,7 @@ class Settings:
     sealtext_cli: str
     gpg_bin: str
     gpg_home: str | None
-    cooldown_seconds: float
+    composer: str | None = None
 
 
 def exact_ciphertext_candidate(data: bytes) -> bytes | None:
@@ -79,17 +83,44 @@ def exact_ciphertext_candidate(data: bytes) -> bytes | None:
     return data
 
 
-def clipboard_bytes(mime: QMimeData) -> bytes | None:
-    # Prefer the exact UTF-8 MIME bytes. QText conversion is a compatibility
-    # fallback and can normalize line endings, so it is used only when needed.
-    for media_type in ("text/plain;charset=utf-8", "text/plain"):
-        if mime.hasFormat(media_type):
-            raw = bytes(mime.data(media_type))
-            if raw:
-                return raw
-    if mime.hasText():
-        return mime.text().encode("utf-8")
-    return None
+
+_CIPHERTEXT_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_PRIMARY_FINGERPRINT = re.compile(r"[0-9A-F]{40}\Z")
+
+
+def parse_recognition_metadata(output: bytes) -> dict[str, Any] | None:
+    try:
+        value = json.loads(output.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    digest = value.get("ciphertext_sha256")
+    hidden = value.get("hidden_recipient_count")
+    matches = value.get("local_matches")
+    if not isinstance(digest, str) or not _CIPHERTEXT_DIGEST.fullmatch(digest):
+        return None
+    if type(hidden) is not int or not 0 <= hidden <= 1024:
+        return None
+    if not isinstance(matches, list) or len(matches) > 64:
+        return None
+    for match in matches:
+        if not isinstance(match, dict):
+            return None
+        fingerprint = match.get("primary_fingerprint")
+        label = match.get("label")
+        if (
+            not isinstance(fingerprint, str)
+            or not _PRIMARY_FINGERPRINT.fullmatch(fingerprint)
+        ):
+            return None
+        if label is not None and (
+            not isinstance(label, str)
+            or len(label) > 512
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in label)
+        ):
+            return None
+    return value
 
 
 def _worker_command(
@@ -129,18 +160,31 @@ class ProcessJob(QObject):
         self,
         settings: Settings,
         operation: str,
-        ciphertext: bytes,
+        input_data: bytes,
         *arguments: str,
         timeout_ms: int,
         max_output: int,
+        program: str | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
-        self._program, self._arguments = _worker_command(
-            settings, operation, *arguments
-        )
-        self._ciphertext = ciphertext
+        if program is None:
+            self._program, self._arguments = _worker_command(
+                settings, operation, *arguments
+            )
+        else:
+            self._program = sys.executable
+            self._arguments = [
+                "-P",
+                "-m",
+                "sealtext.worker",
+                "--program",
+                program,
+                "--",
+                *arguments,
+            ]
+        self._input = input_data
         self._max_output = max_output
         self._output = bytearray()
         self._finished = False
@@ -151,6 +195,7 @@ class ProcessJob(QObject):
 
         self._process = QProcess(self)
         environment = QProcessEnvironment.systemEnvironment()
+        environment.insert("SEALTEXT_GPG", settings.gpg_bin)
         if settings.gpg_home:
             environment.insert("GNUPGHOME", settings.gpg_home)
         self._process.setProcessEnvironment(environment)
@@ -200,8 +245,8 @@ class ProcessJob(QObject):
     def _started(self) -> None:
         pid = int(self._process.processId())
         self._process_group = pid if pid > 0 else None
-        written = self._process.write(self._ciphertext)
-        if written != len(self._ciphertext):
+        written = self._process.write(self._input)
+        if written != len(self._input):
             self._failed = True
             self._begin_termination(None)
             return
@@ -287,7 +332,7 @@ class ProcessJob(QObject):
         self._timer.stop()
         self._kill_timer.stop()
         self._drain_timer.stop()
-        self._ciphertext = b""
+        self._input = b""
         self._output.clear()
         self.completed.emit(result)
         self.deleteLater()
@@ -322,6 +367,8 @@ class RecipientPalette(QDialog):
         ciphertext: bytes,
         metadata: dict[str, Any],
         parent: QWidget | None = None,
+        *,
+        activate: bool = False,
     ) -> None:
         super().__init__(parent)
         self.settings = settings
@@ -330,9 +377,16 @@ class RecipientPalette(QDialog):
         self.children_: list[QWidget] = []
         self.jobs_: set[ProcessJob] = set()
         self._closing = False
+        self._clipboard_data: QMimeData | None = None
+        self._clipboard_token: bytes | None = None
+        self._clipboard_clear_timer = QTimer(self)
+        self._clipboard_clear_timer.setSingleShot(True)
+        self._clipboard_clear_timer.setInterval(COPY_MS)
+        self._clipboard_clear_timer.timeout.connect(self._clear_owned_clipboard)
         self.setWindowTitle("Sealtext recognized")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        if not activate:
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setWindowFlag(Qt.WindowType.Tool, True)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
 
@@ -377,6 +431,10 @@ class RecipientPalette(QDialog):
         reveal.setEnabled(can_try_open)
         reveal.clicked.connect(self.reveal)
         row.addWidget(reveal)
+        edit = QPushButton("Edit & reseal…", self)
+        edit.setEnabled(can_try_open and bool(settings.composer))
+        edit.clicked.connect(self.edit_and_reseal)
+        row.addWidget(edit)
         copy = QPushButton("Copy plaintext…", self)
         copy.setEnabled(can_try_open)
         copy.clicked.connect(self.copy_plaintext)
@@ -426,7 +484,56 @@ class RecipientPalette(QDialog):
         job.completed.connect(completed)
         job.start()
 
+    def _start_program(
+        self,
+        program: str,
+        input_data: bytes,
+        *arguments: str,
+        callback,
+        timeout_ms: int = 900_000,
+    ) -> None:
+        if self._closing:
+            return
+        job = ProcessJob(
+            self.settings,
+            "program",
+            input_data,
+            *arguments,
+            timeout_ms=timeout_ms,
+            max_output=0,
+            program=program,
+            parent=QApplication.instance(),
+        )
+        self.jobs_.add(job)
+
+        def completed(result: bytes | None, *, current: ProcessJob = job) -> None:
+            self.jobs_.discard(current)
+            if not self._closing:
+                callback(result)
+            if self._closing and not self.jobs_:
+                QTimer.singleShot(0, self.close)
+
+        job.completed.connect(completed)
+        job.start()
+
+    def _clear_owned_clipboard(self) -> None:
+        self._clipboard_data = None
+        token, self._clipboard_token = self._clipboard_token, None
+        self._clipboard_clear_timer.stop()
+        if token is None:
+            return
+        clipboard = QApplication.clipboard()
+        current = clipboard.mimeData()
+        if (
+            current is not None
+            and bytes(current.data(_CLIPBOARD_LEASE_MIME)) == token
+        ):
+            clipboard.clear()
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        # Dismissal is an explicit end to this plaintext lease. Clear only the
+        # payload still owned by this process; never erase a later user copy.
+        self._clear_owned_clipboard()
         if self.jobs_:
             event.ignore()
             if not self._closing:
@@ -461,7 +568,7 @@ class RecipientPalette(QDialog):
 
     @staticmethod
     def _decode_plaintext(raw: bytes | None) -> str | None:
-        if raw is None or not raw or len(raw) > MAX_PLAINTEXT or b"\x00" in raw:
+        if raw is None or len(raw) > MAX_PLAINTEXT or b"\x00" in raw:
             return None
         try:
             return raw.decode("utf-8")
@@ -490,6 +597,44 @@ class RecipientPalette(QDialog):
             )
         )
 
+    def edit_and_reseal(self) -> None:
+        if not self.settings.composer:
+            return
+        self._start(
+            "open",
+            "--stdout",
+            max_output=MAX_PLAINTEXT,
+            callback=self._edit_opened,
+        )
+
+    def _edit_opened(self, raw: bytes | None) -> None:
+        plaintext = self._decode_plaintext(raw)
+        if plaintext is None or not self.settings.composer:
+            self._failure("Could not decrypt and verify this object.")
+            return
+        encoded = plaintext.encode("utf-8")
+        del plaintext
+        self.hide()
+        self._start_program(
+            self.settings.composer,
+            encoded,
+            "--copy",
+            "--draft-stdin",
+            "--focus-loss",
+            "mask",
+            callback=self._edit_finished,
+        )
+        del encoded
+
+    def _edit_finished(self, result: bytes | None) -> None:
+        if result is not None:
+            self.close()
+            return
+        if not self._closing:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
     def copy_plaintext(self) -> None:
         answer = QMessageBox.warning(
             self,
@@ -512,135 +657,128 @@ class RecipientPalette(QDialog):
         if plaintext is None:
             self._failure("Could not decrypt and verify this object.")
             return
+        self._clear_owned_clipboard()
         clipboard = QApplication.clipboard()
         data = QMimeData()
+        token = secrets.token_bytes(16)
         data.setData("x-kde-passwordManagerHint", QByteArray(b"secret"))
+        data.setData(_CLIPBOARD_LEASE_MIME, QByteArray(token))
         data.setText(plaintext)
         del plaintext
         clipboard.setMimeData(data)
-
-        def clear_ours() -> None:
-            if clipboard.ownsClipboard() and clipboard.mimeData() is data:
-                clipboard.clear()
-
-        QTimer.singleShot(COPY_MS, clear_ours)
+        self._clipboard_data = data
+        self._clipboard_token = token
+        self._clipboard_clear_timer.start()
 
     def _failure(self, text: str) -> None:
         QMessageBox.information(self, "Sealtext", text)
 
 
-class ClipboardRecognizer(QWidget):
-    def __init__(self, settings: Settings) -> None:
-        super().__init__()
+class OneShotRecognizer(QObject):
+    """Recognize one stdin-supplied object and own its action palette."""
+
+    def __init__(self, settings: Settings, candidate: bytes) -> None:
+        super().__init__(QApplication.instance())
         self.settings = settings
-        # QtWayland does not associate a fully hidden process with a clipboard
-        # seat in a multi-seat compositor. Keep one transparent 1x1 surface so
-        # normal clipboard events are available without taking focus or input.
-        self.setWindowFlags(
-            Qt.WindowType.Tool
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowTransparentForInput
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedSize(1, 1)
-        self.setWindowOpacity(0.0)
-        self.move(0, 0)
-        self.clipboard = QApplication.clipboard()
-        self.last_digest = ""
-        self.last_seen = 0.0
+        self.candidate = candidate
+        self.job: ProcessJob | None = None
         self.palette: RecipientPalette | None = None
-        self.recognition_job: ProcessJob | None = None
-        self.clipboard_generation = 0
-        self.clipboard.dataChanged.connect(self.schedule_check)
-        QTimer.singleShot(120, self.check_clipboard)
+        self._shutdown_requested = False
 
-    def schedule_check(self) -> None:
-        QTimer.singleShot(40, self.check_clipboard)
-
-    def check_clipboard(self) -> None:
-        self.clipboard_generation += 1
-        generation = self.clipboard_generation
-        if self.recognition_job is not None:
-            self.recognition_job.cancel()
-            self.recognition_job = None
-
-        mime = self.clipboard.mimeData()
-        if mime is None:
-            return
-        raw = clipboard_bytes(mime)
-        candidate = exact_ciphertext_candidate(raw or b"")
-        if candidate is None:
-            return
-
+    def start(self) -> None:
         job = ProcessJob(
             self.settings,
             "recognize",
-            candidate,
+            self.candidate,
             "--compact",
             timeout_ms=10_000,
             max_output=MAX_PLAINTEXT,
             parent=self,
         )
-        self.recognition_job = job
-        job.completed.connect(
-            lambda output, current=job, token=generation, data=candidate: self._recognized(
-                current, token, data, output
-            )
-        )
+        self.job = job
+        job.completed.connect(self._recognized)
         job.start()
 
-    def _recognized(
-        self,
-        job: ProcessJob,
-        generation: int,
-        candidate: bytes,
-        output: bytes | None,
-    ) -> None:
-        if self.recognition_job is job:
-            self.recognition_job = None
-        if generation != self.clipboard_generation or output is None:
+    def shutdown(self) -> None:
+        if self._shutdown_requested:
             return
-        try:
-            metadata = json.loads(output.decode("utf-8"))
-            digest = str(metadata["ciphertext_sha256"])
-        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+        self._shutdown_requested = True
+        if self.job is not None:
+            self.job.cancel()
             return
-        now = time.monotonic()
-        if digest == self.last_digest and now - self.last_seen < self.settings.cooldown_seconds:
-            return
-        self.last_digest, self.last_seen = digest, now
         if self.palette is not None:
             self.palette.close()
-        palette = RecipientPalette(self.settings, candidate, metadata)
-        self.palette = palette
-        palette.destroyed.connect(
-            lambda _object=None, current=palette: self._palette_destroyed(current)
+            return
+        QApplication.quit()
+
+    def _recognized(self, output: bytes | None) -> None:
+        self.job = None
+        if self._shutdown_requested or output is None:
+            QApplication.quit()
+            return
+        metadata = parse_recognition_metadata(output)
+        expected_digest = "sha256:" + hashlib.sha256(self.candidate).hexdigest()
+        if metadata is None or metadata["ciphertext_sha256"] != expected_digest:
+            QApplication.quit()
+            return
+        palette = RecipientPalette(
+            self.settings,
+            self.candidate,
+            metadata,
+            activate=True,
         )
-        position: QPoint = QCursor.pos() + QPoint(18, 18)
-        palette.move(position)
+        self.palette = palette
+        palette.destroyed.connect(self._palette_destroyed)
+        palette.move(QCursor.pos() + QPoint(18, 18))
         palette.show()
         palette.raise_()
+        palette.activateWindow()
 
-    def _palette_destroyed(self, palette: RecipientPalette) -> None:
-        if self.palette is palette:
-            self.palette = None
+    def _palette_destroyed(self, _object: object | None = None) -> None:
+        self.palette = None
+        QApplication.quit()
+
+
+def _stdin_ciphertext() -> bytes | None:
+    data = sys.stdin.buffer.read(MAX_CIPHERTEXT + 1)
+    if len(data) > MAX_CIPHERTEXT:
+        return None
+    return exact_ciphertext_candidate(data)
 
 
 def parse_args(argv: list[str] | None = None) -> Settings:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sealtext-cli", required=True, help="absolute reviewed Sealtext executable")
+    parser.add_argument(
+        "--sealtext-cli",
+        required=True,
+        help="absolute reviewed Sealtext executable",
+    )
     parser.add_argument("--gpg", default="gpg", help="GnuPG executable")
-    parser.add_argument("--gpg-home", help="absolute GnuPG home for recipient matching and opening")
-    parser.add_argument("--cooldown-seconds", type=float, default=3.0)
+    parser.add_argument(
+        "--composer",
+        help="absolute private composer executable for Edit & reseal",
+    )
+    parser.add_argument(
+        "--gpg-home",
+        help="absolute GnuPG home for recipient matching and opening",
+    )
     args = parser.parse_args(argv)
     cli = Path(args.sealtext_cli)
     if not cli.is_absolute() or not cli.is_file() or not os.access(cli, os.X_OK):
         parser.error("--sealtext-cli must be an absolute executable file")
     if args.gpg_home and not Path(args.gpg_home).is_absolute():
         parser.error("--gpg-home must be absolute")
-    return Settings(str(cli), args.gpg, args.gpg_home, max(0.0, args.cooldown_seconds))
+    composer = None
+    if args.composer:
+        candidate = Path(args.composer)
+        if (
+            not candidate.is_absolute()
+            or not candidate.is_file()
+            or not os.access(candidate, os.X_OK)
+        ):
+            parser.error("--composer must be an absolute executable file")
+        composer = str(candidate)
+    return Settings(str(cli), args.gpg, args.gpg_home, composer)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -648,14 +786,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         disable_core_dumps()
     except PlatformError:
-        print("sealtext-recognizer: could not harden the local process", file=sys.stderr)
+        print("sealtext-actions: could not harden the local process", file=sys.stderr)
         return 3
-    app = QApplication(["sealtext-clipboard-recognizer"])
-    app.setApplicationName("Sealtext clipboard recognizer")
+
+    candidate = _stdin_ciphertext()
+    if candidate is None:
+        print("sealtext-actions: expected one exact ciphertext", file=sys.stderr)
+        return 2
+
+    app = QApplication(["sealtext-ciphertext-actions"])
+    app.setApplicationName("Sealtext ciphertext actions")
     app.setQuitOnLastWindowClosed(False)
-    recognizer = ClipboardRecognizer(settings)
-    recognizer.show()
-    return app.exec()
+    one_shot = OneShotRecognizer(settings, candidate)
+    QTimer.singleShot(0, one_shot.start)
+    with ShutdownSignalRelay(one_shot.shutdown, parent=one_shot):
+        return app.exec()
 
 
 if __name__ == "__main__":

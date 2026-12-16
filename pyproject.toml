@@ -32,6 +32,9 @@ mediator = ["dbus-fast>=5,<6", "PySide6-Essentials>=6.6,<7"]
 sealtext = "sealtext.cli:main"
 sealtext-compose = "sealtext.composer:main"
 sealtext-mediator = "sealtext.desktop_mediator:main"
+sealtext-dispatch = "sealtext.selection_dispatcher:main"
+sealtext-selection-witness = "sealtext.selection_witness:main"
+sealtext-actions = "sealtext.actions:main"
 
 [project.urls]
 Homepage = "https://github.com/saya-si/sealtext"
