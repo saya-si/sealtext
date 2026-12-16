@@ -27,7 +27,7 @@ class ClipboardReaderTests(unittest.TestCase):
                     wl_paste=wl,
                     xclip=xc,
                 ),
-                (wl, "--type", "text/plain;charset=utf-8", "--no-newline"),
+                (wl, "--type", "text", "--no-newline"),
             )
 
     def test_x11_fallback_and_no_display_refusal(self) -> None:

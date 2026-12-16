@@ -39,7 +39,7 @@ def clipboard_command(
             return (
                 program,
                 "--type",
-                "text/plain;charset=utf-8",
+                "text",
                 "--no-newline",
             )
     if x_display:
