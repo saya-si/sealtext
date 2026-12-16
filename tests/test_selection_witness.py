@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from sealtext.selection_witness import (
+    active_top_levels,
     choose_witness_bytes,
     live_selection_candidate,
     one_selection,
@@ -27,7 +28,65 @@ def process_running(pid: int) -> bool:
     return state not in {"Z", "X"}
 
 
+class FakeState:
+    def __init__(self, *values: str) -> None:
+        self.values = set(values)
+
+    def contains(self, value: str) -> bool:
+        return value in self.values
+
+
+class FakeAccessible:
+    def __init__(self, children=(), states=()) -> None:
+        self.children = list(children)
+        self.state = FakeState(*states)
+
+    @property
+    def childCount(self) -> int:
+        return len(self.children)
+
+    def getChildAtIndex(self, index: int):
+        return self.children[index]
+
+    def getState(self) -> FakeState:
+        return self.state
+
+
+class FakeAtspi:
+    STATE_ACTIVE = "active"
+    STATE_SHOWING = "showing"
+    STATE_VISIBLE = "visible"
+    STATE_DEFUNCT = "defunct"
+
+
 class SelectionWitnessTests(unittest.TestCase):
+    def test_active_top_levels_ignore_inactive_hidden_and_defunct_windows(self) -> None:
+        active = FakeAccessible(states=("active", "showing", "visible"))
+        inactive = FakeAccessible(states=("showing", "visible"))
+        hidden = FakeAccessible(states=("active", "visible"))
+        defunct = FakeAccessible(
+            states=("active", "showing", "visible", "defunct")
+        )
+        desktop = FakeAccessible(
+            children=(
+                FakeAccessible(children=(active, inactive)),
+                FakeAccessible(children=(hidden, defunct)),
+            )
+        )
+        result = active_top_levels(desktop, FakeAtspi, 16)
+        self.assertIsNotNone(result)
+        roots, visited = result
+        self.assertEqual(roots, [active])
+        self.assertEqual(visited, 7)
+
+    def test_active_top_level_discovery_fails_closed_on_budget(self) -> None:
+        windows = [
+            FakeAccessible(states=("active", "showing", "visible"))
+            for _ in range(5)
+        ]
+        desktop = FakeAccessible(children=(FakeAccessible(children=windows),))
+        self.assertIsNone(active_top_levels(desktop, FakeAtspi, 4))
+
     def test_exact_primary_bytes_are_preserved(self) -> None:
         primary = "alpha\nβeta\n".encode()
         self.assertEqual(choose_witness_bytes("alpha\nβeta\n", primary), primary)

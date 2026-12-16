@@ -82,6 +82,64 @@ def one_selection(
     return values[0] if len(values) == 1 else None
 
 
+def active_top_levels(
+    desktop: object, pyatspi: object, maximum_nodes: int
+) -> tuple[list[object], int] | None:
+    """Return active visible application windows without scanning inactive trees.
+
+    AT-SPI application objects conventionally expose top-level windows as
+    direct children. Failing that convention is safer than recursively walking
+    every inactive application and risking stale-focus authority or latency.
+    The returned node count is charged against the caller's traversal budget.
+    """
+    roots: list[object] = []
+    visited = 1  # desktop
+    try:
+        applications = max(0, desktop.childCount)
+    except Exception:
+        return None
+    if applications > maximum_nodes - visited:
+        return None
+    for app_index in range(applications):
+        try:
+            application = desktop.getChildAtIndex(app_index)
+        except Exception:
+            continue
+        if application is None:
+            continue
+        visited += 1
+        if visited > maximum_nodes:
+            return None
+        try:
+            windows = max(0, application.childCount)
+        except Exception:
+            continue
+        if windows > maximum_nodes - visited:
+            return None
+        for window_index in range(windows):
+            try:
+                window = application.getChildAtIndex(window_index)
+            except Exception:
+                continue
+            if window is None:
+                continue
+            visited += 1
+            if visited > maximum_nodes:
+                return None
+            try:
+                state = window.getState()
+                if (
+                    state.contains(pyatspi.STATE_ACTIVE)
+                    and state.contains(pyatspi.STATE_SHOWING)
+                    and state.contains(pyatspi.STATE_VISIBLE)
+                    and not state.contains(pyatspi.STATE_DEFUNCT)
+                ):
+                    roots.append(window)
+            except Exception:
+                continue
+    return roots, visited
+
+
 def focused_selection(*, maximum_nodes: int = 4096) -> str | None:
     address = _default_atspi_address()
     if address is None:
@@ -101,12 +159,19 @@ def focused_selection(*, maximum_nodes: int = 4096) -> str | None:
     if desktop is None or desktop.childCount < 0:
         return None
 
+    discovered = active_top_levels(desktop, pyatspi, maximum_nodes)
+    if discovered is None:
+        return None
+    roots, visited = discovered
+    if not roots:
+        return None
+
     selections: list[str] = []
-    # STATE_ACTIVE normally belongs to a top-level window rather than its text
-    # child. Carry that authority down the ancestry chain. A stale hidden object
-    # may remain STATE_FOCUSED after its window loses activation; it is not live.
-    stack = [(desktop, False)]
-    visited = 0
+    # Only active, visible top-level windows are traversed. Carry that authority
+    # down their subtrees. Inactive applications are never recursively scanned,
+    # so stale focused ranges cannot become authoritative and invocation latency
+    # scales with the active surface rather than the whole accessible desktop.
+    stack = [(root, True) for root in reversed(roots)]
     while stack and visited < maximum_nodes:
         obj, active_ancestor = stack.pop()
         visited += 1
