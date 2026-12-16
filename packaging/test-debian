@@ -1,0 +1,79 @@
+#!/bin/bash
+set -euo pipefail
+export HOME=$(mktemp -d)
+export XDG_DATA_HOME=$HOME/data XDG_CONFIG_HOME=$HOME/config
+export XDG_RUNTIME_DIR=$HOME/runtime
+mkdir -m700 "$XDG_RUNTIME_DIR"
+unset WAYLAND_DISPLAY PYTHONPATH
+packaging/bundle > "$HOME/one.tar"
+packaging/bundle > "$HOME/two.tar"
+cmp "$HOME/one.tar" "$HOME/two.tar"
+tar xf "$HOME/one.tar" -C "$HOME"
+cd "$HOME/sealtext-test"
+manage() { ./packaging/xfce.py "$@"; }
+shortcut() { xfconf-query -c xfce4-keyboard-shortcuts "$@"; }
+prop='/commands/custom/<Primary>e'
+alias_prop='/xfwm4/custom/<Control>E'
+shortcut -p /commands/custom/override -n -t bool -s true
+shortcut -p "$alias_prop" -n -t string -s existing
+manage install
+export PATH="$HOME/.local/opt/sealtext-test/bin:$PATH"
+manage doctor
+if manage enable; then exit 1; fi
+test "$(shortcut -p "$alias_prop")" = existing
+shortcut -p "$alias_prop" -r
+manage enable
+manage enable
+test "$(shortcut -p "$prop")" = "$(command -v sealtext-xfce)"
+manage disable
+if shortcut -p "$prop"; then exit 1; fi
+manage enable
+shortcut -p "$prop" -s replacement
+manage uninstall
+test "$(shortcut -p "$prop")" = replacement
+test ! -e "$XDG_DATA_HOME/applications/si.saya.SealtextTest.desktop"
+test ! -e "$HOME/.local/opt/sealtext-test"
+manage install
+sealtext-compose --help
+sealtext-actions --help
+
+# The two disposable homes exchange only public exports.
+for who in flow debian; do
+    export GNUPGHOME=$HOME/$who
+    mkdir -m700 "$GNUPGHOME"
+    gpg --batch --passphrase '' --quick-generate-key "$who <test@$who.invalid>" ed25519 sign 0
+    primary=$(gpg --with-colons --list-keys | awk -F: '$1=="fpr"{print $10}')
+    gpg --batch --passphrase '' --quick-add-key "$primary" cv25519 encr 0
+    gpg --with-colons --with-subkey-fingerprint --list-keys | awk -F: '$1=="fpr"{print $10}' > "$who.pins"
+    gpg --export "$primary" > "$who.pub"
+done
+mapfile -t flow < flow.pins
+mapfile -t debian < debian.pins
+sealtext-xfce verify-local "${debian[@]}"
+if sealtext-xfce verify-local "${debian[0]}" "${flow[1]}"; then exit 1; fi
+if sealtext-xfce import-public flow.pub "${flow[0]}" "${debian[1]}"; then exit 1; fi
+if gpg --list-keys "${flow[0]}"; then exit 1; fi
+sealtext-xfce import-public flow.pub "${flow[@]}"
+if gpg --list-secret-keys "${flow[0]}"; then exit 1; fi
+export GNUPGHOME=$HOME/flow
+sealtext-xfce import-public debian.pub "${debian[@]}"
+printf 'dummy\n' > expected
+sealtext seal --signer "${flow[0]}" --recipient "${debian[0]}" --kind note --target issue22 < expected > inbound
+export GNUPGHOME=$HOME/debian
+sealtext recognize < inbound
+sealtext open --stdout --expect-issuer "${flow[0]}" --expect-target issue22 < inbound | cmp expected -
+sealtext seal --signer "${debian[0]}" --recipient "${debian[0]}" --recipient "${flow[0]}" \
+    --kind note --target issue22 < expected > outbound
+for who in debian flow; do
+    GNUPGHOME=$HOME/$who sealtext open --stdout --expect-issuer "${debian[0]}" \
+        --expect-kind note --expect-target issue22 < outbound | cmp expected -
+done
+xclip -selection clipboard -in < inbound
+# An explicit read must leave the owner's bytes intact. No automatic release.
+timeout 3 sealtext-xfce copied || test "$?" = 124
+xclip -selection clipboard -out | cmp inbound -
+printf 'unrelated' | xclip -selection clipboard -in
+if timeout 3 sealtext-xfce copied; then exit 1; else test "$?" = 3; fi
+test "$(xclip -selection clipboard -out)" = unrelated
+manage uninstall
+GNUPGHOME=$HOME/debian gpg --list-secret-keys "${debian[0]}"

@@ -133,3 +133,30 @@ jobs:
           tests.test_selection_witness
           tests.test_signal_relay
           -v
+
+  xfce-debian-13:
+    runs-on: ubuntu-latest
+    container: debian:13
+    steps:
+      - name: Install desktop test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git gnupg python3-pyside6.qtwidgets python3-pyatspi xfconf \
+            procps xclip xvfb xauth dbus-daemon
+      - uses: actions/checkout@v4
+      - name: Rebuild and exercise the installed bundle without Fcitx
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          xvfb-run -a dbus-run-session -- packaging/test-debian
+      - name: Exercise Qt, clipboard, keyring and selection guards
+        run: PYTHONPATH=src QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+      - name: Build optional Fcitx addon and test real input contexts
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake fcitx5 libfcitx5core-dev python3-gi gir1.2-glib-2.0
+          cmake -S adapters/fcitx5-return -B build/return \
+            -DCMAKE_INSTALL_PREFIX=/tmp/return -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build/return -j2
+          cmake --install build/return
+          PYTHONPATH=src python3 adapters/fcitx5-return/smoke.py /tmp/return
