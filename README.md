@@ -2,7 +2,7 @@
 
 **Portable signed, recipient-encrypted text for arbitrary storage and UI contexts.**
 
-[Debian 13 XFCE test bundle and acceptance checks](docs/debian-xfce.md)
+[Platform and acceptance matrix](docs/platforms.md) · [Debian/XFCE bundle and checks](docs/debian-xfce.md)
 
 Sealtext treats ciphertext as a composable text type rather than as content trapped inside a particular vault application. A sealed object can live in a Grist cell, file, email, issue, note, database field, clipboard, QR code, or any other carrier that preserves text.
 
@@ -12,7 +12,7 @@ seal here   ·   inspect here   ·   read here   ·   use here   ·   carry anyw
 
 Sealtext is **not primarily a password manager**. Passwords, tokens, recovery codes, private notes, form values, inter-agent messages, and other small text values are applications of the same primitive.
 
-> **Status: pre-alpha research implementation. Do not entrust production secrets to it yet.** The format, command line, and security properties are under active design and have not received an independent security review.
+> **Status: alpha research implementation.** Use low-consequence, revocable values first. The protocol and release paths have automated interoperability, lifecycle, code-review and security-review evidence, but have not received an independent professional security audit. Do not yet entrust high-consequence administrative roots or irreplaceable recovery material to Sealtext.
 
 ## Why
 

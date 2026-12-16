@@ -1,6 +1,6 @@
 # Security policy
 
-Sealtext is pre-alpha and has not received an independent security audit. Do not use it for production secrets yet.
+Sealtext is an alpha research implementation and has not received an independent professional security audit. Use low-consequence, revocable values first; do not entrust high-consequence administrative roots or irreplaceable recovery material to it yet.
 
 ## Reporting a vulnerability
 
