@@ -136,7 +136,10 @@ jobs:
 
   xfce-debian-13:
     runs-on: ubuntu-latest
-    container: debian:13
+    container:
+      image: debian:13
+      # Reap orphaned descendants so process-group drain tests observe exit.
+      options: --init
     steps:
       - name: Install desktop test dependencies
         run: |
