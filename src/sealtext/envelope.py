@@ -38,7 +38,7 @@ def _crc24(crc: int, data: bytes) -> int:
     return crc
 
 
-def read_armor(source: BinaryIO, packets: BinaryIO) -> str:
+def read_armor(source: BinaryIO, packets: BinaryIO, *, public_key: bool = False) -> str:
     """Decode one message and hash its exact input, including line endings.
 
     GnuPG 2.2 and 2.4 can mistake the end delimiter for data when the
@@ -51,8 +51,9 @@ def read_armor(source: BinaryIO, packets: BinaryIO) -> str:
         digest.update(raw)
         return raw.removesuffix(b"\r\n").removesuffix(b"\n")
 
-    if line() != b"-----BEGIN PGP MESSAGE-----":
-        raise FormatError("expected an ASCII-armored PGP MESSAGE")
+    kind = b"PUBLIC KEY BLOCK" if public_key else b"MESSAGE"
+    if line() != b"-----BEGIN PGP " + kind + b"-----":
+        raise FormatError("unexpected OpenPGP armor type")
     while header := line():
         if len(header) > 1024 or not re.fullmatch(rb"[A-Za-z0-9-]+: [ -~]*", header):
             raise FormatError("invalid OpenPGP armor header")
@@ -77,7 +78,7 @@ def read_armor(source: BinaryIO, packets: BinaryIO) -> str:
         if data[1:] != base64.b64encode(crc.to_bytes(3, "big")):
             raise FormatError("invalid OpenPGP armor checksum")
         data = line()
-    if data != b"-----END PGP MESSAGE-----" or source.read(1):
+    if data != b"-----END PGP " + kind + b"-----" or source.read(1):
         raise FormatError("expected a single complete OpenPGP armor block")
     packets.seek(0)
     return digest.hexdigest()

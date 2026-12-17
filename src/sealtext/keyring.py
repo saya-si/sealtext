@@ -108,7 +108,7 @@ class Certificate:
             if key.secret_available
         )
 
-    def usable_secret_signing_keys(
+    def usable_signing_keys(
         self, *, when: int | None = None
     ) -> tuple[KeyMaterial, ...]:
         now = int(time.time()) if when is None else when
@@ -124,8 +124,10 @@ class Certificate:
             and "D" not in key.capabilities
             and key.usable_at(now)
             and key.is_v4
-            and key.secret_available
         )
+
+    def usable_secret_signing_keys(self, *, when: int | None = None) -> tuple[KeyMaterial, ...]:
+        return tuple(key for key in self.usable_signing_keys(when=when) if key.secret_available)
 
 
 @dataclass(frozen=True)

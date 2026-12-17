@@ -158,6 +158,37 @@ class CiphertextActionTests(unittest.TestCase):
             with self.subTest(value=value[:60]):
                 self.assertIsNone(recognizer.parse_recognition_metadata(value))
 
+    def test_missing_signer_requires_new_action_after_pinned_inspection(self):
+        palette = self._palette(match=True)
+        self.addCleanup(palette.close)
+        primary, signing = "A" * 40, "B" * 40
+        palette._missing(json.dumps({
+            "unverified_issuer": primary, "advisory_key_id": signing[-16:]
+        }).encode())
+        self.assertIn("unverified", palette._note.text())
+        self.assertIn("advisory", palette._note.text())
+        self.assertFalse(palette._locate.isHidden())
+        self.assertTrue(palette._import.isHidden())
+        self.assertFalse(palette._envelope.isHidden())
+        self.assertEqual(palette._dismiss.text(), "Cancel")
+        options = ("--signer-certificate", "/local/key", "--expect-issuer", primary,
+                   "--certificate-sha256", "0" * 64)
+        with patch.object(palette, "_start") as start:
+            palette._verified(json.dumps({
+                "verified_signer_fingerprint": primary,
+                "verified_signing_key_fingerprint": signing,
+            }).encode(), options, "Local file")
+            start.assert_not_called()
+            self.assertIn(primary, palette._note.text())
+            self.assertIn(signing, palette._note.text())
+            self.assertFalse(palette._import.isHidden())
+            self.assertEqual(self.app.clipboard().text(), "")
+            self.assertEqual(palette.children_, [])
+            with patch.object(recognizer.QMessageBox, "exec",
+                              return_value=recognizer.QMessageBox.StandardButton.Cancel):
+                palette._import_signer()
+            start.assert_not_called()
+
     def test_recipient_match_enables_explicit_actions(self) -> None:
         palette = self._palette(match=True)
         buttons = {button.text(): button for button in palette.findChildren(QPushButton)}
