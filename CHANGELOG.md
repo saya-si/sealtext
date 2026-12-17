@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.0a2 — 2026-12-17
+
+- Added offline missing-signer recovery without weakening authenticated release: a recipient may supply a local public certificate pinned by full primary fingerprint and, when retained or loaded from a registry, exact SHA-256. Verification occurs in a disposable public-only GnuPG home with automatic discovery and import disabled; UID and email labels never authorize identity.
+- Added a first-class desktop missing-signer state that labels issuer and one-pass key ID as unverified/advisory, releases no plaintext, requires a fresh post-verification action, and makes permanent public-certificate import a separate confirmed operation followed by local re-verification.
+- Added adversarial coverage for same-UID wrong keys, absent signing bindings, revoked or expired certificates, forged signed data, mixed/secret packets, context mismatch, ownertrust/private-custody drift, and network lookup paths.
+- Published the dedicated Saya Sealtext v1 public certificate and its exact primary, signing, encryption and file-digest pins. No Sealtext wire-format or protocol semantics changed.
+
 ## 0.1.0a1 — 2026-12-16
 
 - Added explicit one-shot clipboard dispatch for ordinary text or exact Sealtext armor. It reuses the private selection classifier and transport, installs no clipboard monitor, and is suitable for a separate `Ctrl+Alt+E` binding.
