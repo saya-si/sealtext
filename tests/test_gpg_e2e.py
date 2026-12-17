@@ -369,6 +369,19 @@ class MissingSignerTests(GpgFixture):
         self.refused(["use", *self.options, "--expect-target", "wrong", "--", *child])
         self.assertFalse(marker.exists())
 
+    def test_local_cache_uses_only_the_caller_pin(self):
+        cache = self.home.parent / "cache"
+        cache.mkdir()
+        (cache / f"{self.alice_fpr}.asc").write_bytes(self.public)
+        args = ["inspect", "--signer-cache", str(cache)]
+        self.refused(args)
+        self.refused([*args, "--expect-issuer", self.bob_fpr])
+        result = self._cli(self.home, [*args, "--expect-issuer", self.alice_fpr], self.cipher)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(self.body, result.stdout)
+        self.assertEqual(json.loads(result.stdout)["signer_certificate"]["sha256"], self.confirm[1])
+        self.refused(["inspect"])
+
     def test_ephemeral_offline_verification(self):
         log = self.home / "calls"
         wrapper = self.home / "offline-gpg"

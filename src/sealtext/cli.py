@@ -18,6 +18,7 @@ from .core import (
     SealtextError,
     build_headers,
     copy_body,
+    normalize_fingerprint,
     open_body,
 )
 from .gpg import CryptoError, MissingSigner, VerificationError, VerifiedObject, decrypt_and_verify, seal_to_stream
@@ -37,7 +38,9 @@ MAX_ARMORED_OBJECT = 128 * 1024
 
 def _add_expectations(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--missing-signer-json", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--signer-certificate", type=Path, help="local public export for this object only")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--signer-certificate", type=Path, help="local public export for this object")
+    source.add_argument("--signer-cache", type=Path, help="local directory of PRIMARY.asc exports")
     parser.add_argument("--certificate-sha256", help="pin exact certificate file bytes")
     parser.add_argument("--expect-kind", help="require an exact signed kind value")
     parser.add_argument("--expect-target", help="require an exact signed target value")
@@ -216,12 +219,13 @@ def _run_seal(args: argparse.Namespace) -> int:
 def _verified(args: argparse.Namespace) -> VerifiedObject:
     permanent = getattr(args, "import_public_certificate", False)
     candidate = None
-    if args.signer_certificate:
+    if args.signer_certificate or args.signer_cache:
         if not args.expect_issuer:
             raise PolicyError("supply an independently pinned --expect-issuer")
-        candidate = SignerCertificate(
-            args.signer_certificate, args.expect_issuer, args.certificate_sha256, permanent
-        )
+        pin = normalize_fingerprint(args.expect_issuer)
+        # Construct cache paths only from an independently supplied full pin.
+        path = args.signer_certificate or args.signer_cache / f"{pin}.asc"
+        candidate = SignerCertificate(path, pin, args.certificate_sha256, permanent)
     elif args.certificate_sha256 or permanent:
         raise PolicyError("select a local --signer-certificate")
     verified = decrypt_and_verify(

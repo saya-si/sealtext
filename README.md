@@ -241,7 +241,9 @@ Obtain the full primary fingerprint independently. A name, email, key ID,
 profile URL or the object's own issuer claim cannot authorize a signer.
 
 Select one local binary or armored public export (up to 4 MiB), including
-a file from an explicitly configured principal cache. For a repository or
+a file from an explicitly configured principal cache. Use `--signer-cache DIR`
+in place of `--signer-certificate FILE` to select `DIR/FINGERPRINT.asc` by
+the caller’s full uppercase primary pin. For a repository or
 release asset, supply its independently pinned SHA-256 over the exact file,
 including line endings. Sealtext never downloads certificates.
 
@@ -270,6 +272,19 @@ and independent fingerprint, then review the verified details. **Verify this
 object only** keeps the pins for that palette. **Import public certificate…**
 requires confirmation. Neither choice resumes an earlier plaintext action.
 Offline verification can only account for revocations available locally.
+
+### Dedicated Saya Sealtext certificate
+
+The [public export](certificates/saya-sealtext-v1.asc) is available in this
+repository and test bundles. Confirm the primary independently before use.
+The GitHub profile and certificate UIDs supply no authority.
+
+| Field | Pin |
+| --- | --- |
+| Primary | `E66CD08EA61F73208C8AE264C4627D0D75B55539` |
+| Signing subkey | `105CFA4064902D13095BAFF2DD5BB558B4F03A34` |
+| Encryption subkey | `A69A5B4A5C832A1BF923BCE4F0FBFDA9A95BCA5F` |
+| File SHA-256 | `fe0306684e9a6f38c4bc4836bd9b92ade1fcd9f55f8bd2ffa43f3f1a273b89bf` |
 
 ## Revocation and history
 
