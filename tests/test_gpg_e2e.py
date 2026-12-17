@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -35,7 +37,9 @@ def run_checked(command: list[str], *, env: dict[str, str], input_data: bytes | 
 
 @unittest.skipUnless(shutil.which("gpg"), "requires GnuPG")
 @unittest.skipUnless(hasattr(os, "memfd_create"), "requires Linux memfd_create")
-class GpgEndToEndTests(unittest.TestCase):
+class GpgFixture(unittest.TestCase):
+    recipient_only = False
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.temp = tempfile.TemporaryDirectory(prefix="sealtext-e2e-")
@@ -54,13 +58,15 @@ class GpgEndToEndTests(unittest.TestCase):
         cls._generate_identity(cls.bob_home, "Bob Test <bob@sealtext.invalid>")
         cls.alice_fpr = cls._fingerprints(cls.alice_home)[0]
         cls.bob_fpr, cls.bob_encryption_fpr = cls._fingerprints(cls.bob_home)
+        cls.without_signing_key = cls._gpg(cls.alice_home, "--export", cls.alice_fpr)
         cls._gpg(cls.alice_home, "--quick-add-key", cls.alice_fpr, "ed25519", "sign", "0")
         cls.alice_signing_fpr = cls._fingerprints(cls.alice_home)[-1]
 
         alice_public = cls._gpg(cls.alice_home, "--armor", "--export", cls.alice_fpr)
         bob_public = cls._gpg(cls.bob_home, "--armor", "--export", cls.bob_fpr)
         cls._gpg(cls.alice_home, "--import", input_data=bob_public)
-        cls._gpg(cls.bob_home, "--import", input_data=alice_public)
+        if not cls.recipient_only:
+            cls._gpg(cls.bob_home, "--import", input_data=alice_public)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -164,6 +170,8 @@ class GpgEndToEndTests(unittest.TestCase):
             input_data=payload,
         )
 
+
+class GpgEndToEndTests(GpgFixture):
     def test_two_recipients_can_open_and_signature_is_bound(self) -> None:
         body = "shared encrypted text — not specifically a password".encode()
         ciphertext = self._seal(body)
@@ -322,6 +330,163 @@ class GpgEndToEndTests(unittest.TestCase):
         result = self._cli(self.bob_home, ["open", "--stdout"], tampered)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
+
+
+class MissingSignerTests(GpgFixture):
+    recipient_only = True
+    body = b"private sentinel, never in diagnostics"
+
+    def setUp(self):
+        self.home = self.bob_home
+        self.path = self.home.parent / "selected.asc"
+        self.public = self._gpg(self.alice_home, "--armor", "--export", self.alice_fpr)
+        self.path.write_bytes(self.public)
+        self.cipher = self._seal(self.body)
+        self.options = ["--signer-certificate", str(self.path), "--expect-issuer", self.alice_fpr]
+        self.confirm = [
+            "--certificate-sha256", hashlib.sha256(self.public).hexdigest(),
+            "--import-public-certificate",
+        ]
+
+    def refused(self, args, cipher=None):
+        result = self._cli(self.home, args, cipher or self.cipher)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertNotIn(self.body, result.stderr)
+        self.assertNotIn(self.alice_fpr, self._fingerprints(self.home))
+        return result.stderr
+
+    def test_missing_is_advisory_only(self):
+        error = self.refused(["open", "--stdout"])
+        self.assertIn(b"Signer certificate is missing", error)
+        self.assertIn(f"{self.alice_fpr} (unverified)".encode(), error)
+        self.assertIn(f"{self.alice_signing_fpr[-16:]} (advisory)".encode(), error)
+        self.assertIn(b"No plaintext has been released", error)
+        self.assertNotIn(b"example.invalid", error)
+        marker = self.home / "started"
+        child = [sys.executable, "-c", f"open({str(marker)!r},'w').close()"]
+        self.refused(["use", "--", *child])
+        self.refused(["use", *self.options, "--expect-target", "wrong", "--", *child])
+        self.assertFalse(marker.exists())
+
+    def test_ephemeral_offline_verification(self):
+        log = self.home / "calls"
+        wrapper = self.home / "offline-gpg"
+        wrapper.write_text(
+            '#!/bin/sh\necho "$*" >> "' + str(log) + '"\nexec gpg "$@"\n'
+        )
+        wrapper.chmod(0o700)
+        keybox = self.home / "pubring.kbx"
+        before = keybox.read_bytes()
+        args = ["--gpg", str(wrapper)]
+        inspected = self._cli(self.home, [*args, "inspect", *self.options], self.cipher)
+        self.assertEqual(inspected.returncode, 0, inspected.stderr)
+        self.assertNotIn(self.body, inspected.stdout)
+        meta = json.loads(inspected.stdout)
+        self.assertEqual(meta["verified_signer_fingerprint"], self.alice_fpr)
+        self.assertEqual(meta["verified_signing_key_fingerprint"], self.alice_signing_fpr)
+        self.assertEqual(meta["signer_certificate"], {
+            "file": str(self.path), "sha256": self.confirm[1], "scope": "object only",
+        })
+        opened = self._cli(self.home, [*args, "open", "--stdout", *self.options], self.cipher)
+        self.assertEqual(opened.stdout, self.body, opened.stderr)
+        self.assertEqual(before, keybox.read_bytes())
+        calls = log.read_text().splitlines()
+        self.assertTrue(any("--homedir" in call and "--decrypt" in call for call in calls))
+        for call in calls:
+            self.assertIn("--no-options", call)
+            self.assertIn("--auto-key-locate clear", call)
+            self.assertIn("--no-auto-key-retrieve", call)
+            self.assertIn("--no-auto-key-import", call)
+            self.assertIn("--disable-dirmngr", call)
+            self.assertNotIn("--auto-key-retrieve", call.split())
+            if "--homedir" in call:
+                self.assertFalse(Path(call.split("--homedir ")[1].split()[0]).exists())
+        self.refused(["inspect"])
+
+    def test_unpinned_mismatched_and_mixed_candidates(self):
+        self.refused(["inspect", *self.options[:2]])
+        self.refused(["inspect", *self.options[:-1], self.bob_fpr])
+        self.refused(["inspect", *self.options[:-1], self.alice_fpr[-16:]])
+        self.refused(["inspect", *self.options, "--certificate-sha256", "0" * 64])
+        self.refused(["inspect", *self.options, "--import-public-certificate"])
+        impostor = self.home.parent / "impostor"
+        impostor.mkdir(mode=0o700)
+        self._generate_identity(impostor, "Alice Test <alice@sealtext.invalid>")
+        binary = self._gpg(self.alice_home, "--export", self.alice_fpr)
+        secret = self._gpg(self.alice_home, "--export-secret-keys", self.alice_fpr)
+        for label, data in {
+            "same UID different primary": self._gpg(impostor, "--export"),
+            "missing signing subkey": self.without_signing_key,
+            "wrong primary": self._gpg(self.home, "--export", self.bob_fpr),
+            "secret": secret,
+            "mixed": binary + secret,
+            "two primaries": binary + binary,
+            "two armors": self.public * 2,
+            "compressed stream": binary + b"\xc8\x02\x00\x00",
+            "trust": binary + b"\xcc\x01\x06",
+            "ownertrust": (self.alice_fpr + ":6:\n").encode(),
+        }.items():
+            with self.subTest(label=label):
+                self.path.write_bytes(data)
+                self.refused(["open", "--stdout", *self.options])
+
+    def test_no_import_on_bad_signature_or_context(self):
+        args = ["inspect", *self.options, *self.confirm]
+        self.refused([*args, "--expect-target", "wrong"])
+        forged = self._encrypt(self._payload(self.bob_fpr, self.body, issuer=self.bob_fpr), "--sign")
+        self.refused(args, forged)
+        signed = self._gpg(self.home, "--unwrap", "--decrypt", input_data=self.cipher)
+        self.assertIn(self.body, signed)
+        damaged = self._encrypt(signed.replace(self.body, b"x" * len(self.body)), "--no-literal")
+        self.refused(args, damaged)
+
+    def test_revoked_and_expired_candidate(self):
+        other = self.home.parent / "changed"
+        other.mkdir(mode=0o700)
+        secret = self._gpg(self.alice_home, "--export-secret-keys", self.alice_fpr)
+        self._gpg(other, "--import", input_data=secret)
+        self._gpg(other, "--quick-set-expire", self.alice_fpr, "1d")
+        self.path.write_bytes(self._gpg(other, "--export", self.alice_fpr))
+        future = self.home / "future-gpg"
+        future.write_text(f'#!/bin/sh\nexec gpg --faked-system-time {int(time.time()) + 172800} "$@"\n')
+        future.chmod(0o700)
+        error = self.refused(["--gpg", str(future), "open", "--stdout", *self.options])
+        self.assertIn(b"usable signing key", error)
+        rev = (self.alice_home / "openpgp-revocs.d" / (self.alice_fpr + ".rev")).read_bytes()
+        self._gpg(other, "--import", input_data=rev[rev.index(b"-----BEGIN PGP"):])
+        self.path.write_bytes(self._gpg(other, "--export", self.alice_fpr))
+        self.assertIn(b"usable signing key", self.refused(["open", "--stdout", *self.options]))
+
+    def test_explicit_import_preserves_private_state_and_ownertrust(self):
+        # Use a separate recipient so the shared fixture remains recipient-only.
+        home = self.home.parent / "permanent"
+        home.mkdir(mode=0o700)
+        secret = self._gpg(self.home, "--export-secret-keys", self.bob_fpr)
+        self._gpg(home, "--import", input_data=secret)
+        self._gpg(home, "--import-ownertrust", input_data=(self.bob_fpr + ":6:\n").encode())
+        (home / "gpg.conf").write_text("# preserve\n")
+        (home / "gpg-agent.conf").write_text("# preserve agent\n")
+
+        def snapshot():
+            trust = self._gpg(home, "--export-ownertrust").splitlines()
+            return (
+                [line for line in trust if not line.startswith(b"#")],
+                {p: hashlib.sha256(p.read_bytes()).digest() for p in [*home.glob("*.conf"), *home.glob("private-keys-v1.d/*")]},
+                {p: p.stat().st_ino for p in home.glob("S.gpg-agent*")},
+            )
+
+        # GnuPG may migrate a freshly restored test secret on first decryption.
+        missing = self._cli(home, ["inspect"], self.cipher)
+        self.assertIn(b"Signer certificate is missing", missing.stderr)
+        before = snapshot()
+        result = self._cli(home, ["inspect", *self.options, *self.confirm], self.cipher)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(self.body, result.stdout)
+        self.assertEqual(json.loads(result.stdout)["signer_certificate"]["scope"], "imported")
+        self.assertEqual(before, snapshot())
+        self.assertIn(self.alice_fpr, self._fingerprints(home))
+        self.assertEqual(self._cli(home, ["open", "--stdout"], self.cipher).stdout, self.body)
 
 
 if __name__ == "__main__":

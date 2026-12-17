@@ -16,7 +16,6 @@ from pathlib import Path
 
 from .core import PlatformError
 from .envelope import SIGNATURE_ALGORITHMS
-from .gpg import _gpg_base
 
 _V4_FINGERPRINT = re.compile(r"[0-9A-F]{40}\Z")
 _FINGERPRINT = re.compile(r"[0-9A-F]{40}(?:[0-9A-F]{24})?\Z")
@@ -108,7 +107,7 @@ class Certificate:
             if key.secret_available
         )
 
-    def usable_secret_signing_keys(
+    def usable_signing_keys(
         self, *, when: int | None = None
     ) -> tuple[KeyMaterial, ...]:
         now = int(time.time()) if when is None else when
@@ -124,8 +123,12 @@ class Certificate:
             and "D" not in key.capabilities
             and key.usable_at(now)
             and key.is_v4
-            and key.secret_available
         )
+
+    def usable_secret_signing_keys(
+        self, *, when: int | None = None
+    ) -> tuple[KeyMaterial, ...]:
+        return tuple(key for key in self.usable_signing_keys(when=when) if key.secret_available)
 
 
 @dataclass(frozen=True)
@@ -361,6 +364,21 @@ def parse_colon_listing(
     if len(all_fingerprints) != len(set(all_fingerprints)):
         raise KeyringError("duplicate GnuPG key fingerprint")
     return tuple(certificates)
+
+
+def _gpg_base(gpg_bin: str) -> list[str]:
+    return [
+        gpg_bin,
+        "--no-options",
+        "--batch",
+        "--yes",
+        "--no-tty",
+        "--auto-key-locate",
+        "clear",
+        "--no-auto-key-retrieve",
+        "--no-auto-key-import",
+        "--disable-dirmngr",
+    ]
 
 
 def list_certificates(

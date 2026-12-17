@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from . import __version__
 from .core import (
@@ -16,24 +17,28 @@ from .core import (
     PolicyError,
     SealtextError,
     build_headers,
-    check_expectations,
     copy_body,
     open_body,
 )
-from .gpg import CryptoError, VerificationError, decrypt_and_verify, seal_to_stream
+from .gpg import CryptoError, MissingSigner, VerificationError, VerifiedObject, decrypt_and_verify, seal_to_stream
 from .keyring import list_certificates
 from .recognition import recognize_envelope
 from .runtime import disable_core_dumps
+from .signer import SignerCertificate
 
 EXIT_CRYPTO = 3
 EXIT_VERIFICATION = 4
 EXIT_POLICY = 5
 EXIT_PLATFORM = 6
+EXIT_MISSING_SIGNER = 7
 MAX_ARMORED_OBJECT = 128 * 1024
 
 
 
 def _add_expectations(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--missing-signer-json", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--signer-certificate", type=Path, help="local public export for this object only")
+    parser.add_argument("--certificate-sha256", help="pin exact certificate file bytes")
     parser.add_argument("--expect-kind", help="require an exact signed kind value")
     parser.add_argument("--expect-target", help="require an exact signed target value")
     parser.add_argument("--expect-object-id", help="require an exact signed object-id")
@@ -98,6 +103,11 @@ def _parser() -> argparse.ArgumentParser:
     inspect = commands.add_parser(
         "inspect",
         help="decrypt and verify, then print authenticated metadata without the body",
+    )
+    _add_expectations(inspect)
+    inspect.add_argument(
+        "--import-public-certificate", action="store_true",
+        help="confirm permanent public import after verification (requires SHA-256 and issuer)",
     )
     inspect.add_argument(
         "--compact", action="store_true", help="emit compact JSON instead of indented JSON"
@@ -203,8 +213,32 @@ def _run_seal(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verified(args: argparse.Namespace) -> VerifiedObject:
+    permanent = getattr(args, "import_public_certificate", False)
+    candidate = None
+    if args.signer_certificate:
+        if not args.expect_issuer:
+            raise PolicyError("supply an independently pinned --expect-issuer")
+        candidate = SignerCertificate(
+            args.signer_certificate, args.expect_issuer, args.certificate_sha256, permanent
+        )
+    elif args.certificate_sha256 or permanent:
+        raise PolicyError("select a local --signer-certificate")
+    verified = decrypt_and_verify(
+        input_stream=sys.stdin.buffer, gpg_bin=args.gpg,
+        expectations=_expectations(args), candidate=candidate,
+    )
+    if candidate and args.command_name != "inspect":
+        print(
+            f"Verified primary {verified.signer_primary_fingerprint}, "
+            f"signing key {verified.signing_key_fingerprint}, "
+            f"certificate {json.dumps(verified.certificate)}", file=sys.stderr,
+        )
+    return verified
+
+
 def _run_inspect(args: argparse.Namespace) -> int:
-    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
+    with _verified(args) as verified:
         if args.compact:
             json.dump(
                 verified.metadata(),
@@ -261,8 +295,7 @@ def _run_open(args: argparse.Namespace) -> int:
             "refusing to reveal plaintext in an interactive terminal without --allow-terminal"
         )
 
-    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
-        check_expectations(verified.parsed, **_expectations(args))
+    with _verified(args) as verified:
         _warn_recipients(verified.recipient_comparison)
         copy_body(verified.fd, verified.parsed, sys.stdout.buffer)
     return 0
@@ -275,8 +308,7 @@ def _run_use(args: argparse.Namespace) -> int:
     if not command:
         raise PolicyError("use requires a child command after --")
 
-    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
-        check_expectations(verified.parsed, **_expectations(args))
+    with _verified(args) as verified:
         _warn_recipients(verified.recipient_comparison)
         with open_body(verified.fd, verified.parsed) as plaintext:
             try:
@@ -303,6 +335,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command_name == "use":
             return _run_use(args)
         parser.error(f"unknown command: {args.command_name}")
+    except MissingSigner as exc:
+        if args.missing_signer_json:
+            print(json.dumps([exc.issuer, exc.signing_id]), file=sys.stderr)
+            return EXIT_MISSING_SIGNER
+        print(exc, file=sys.stderr)
+        print("Use inspect --signer-certificate FILE --expect-issuer FULL_FINGERPRINT "
+              "or recognize to inspect the envelope.", file=sys.stderr)
+        return EXIT_MISSING_SIGNER
     except VerificationError as exc:
         print(f"sealtext: verification failed: {exc}", file=sys.stderr)
         return EXIT_VERIFICATION

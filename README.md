@@ -232,6 +232,45 @@ before `open` or `use`. These diagnostics are advisory. Even a consistent
 result cannot prove exclusivity. Key IDs may be hidden or ambiguous, and
 any readable recipient can share the plaintext.
 
+## Recover a missing signer offline
+
+After successful local decryption, exit code 7 means the signer certificate
+is missing. Only the **unverified** issuer claim and advisory one-pass key ID
+are reported. Use `sealtext recognize < value.seal` to inspect the envelope.
+Obtain the full primary fingerprint independently. A name, email, key ID,
+profile URL or the object's own issuer claim cannot authorize a signer.
+
+Select one local binary or armored public export (up to 4 MiB), including
+a file from an explicitly configured principal cache. For a repository or
+release asset, supply its independently pinned SHA-256 over the exact file,
+including line endings. Sealtext never downloads certificates.
+
+```sh
+sealtext inspect --expect-issuer "$primary" --signer-certificate "$file" \
+  --certificate-sha256 "$sha256" < value.seal
+```
+
+For a hand-selected local file you can omit the digest on first inspection.
+Review the source path, SHA-256, verified primary, signing key and signed
+context. To release just this object, repeat the pins with an explicit action.
+
+```sh
+sealtext open --stdout --expect-target "$target" --expect-issuer "$primary" \
+  --signer-certificate "$file" --certificate-sha256 "$sha256" < value.seal > body
+```
+
+To add the verified public certificate permanently, repeat the inspection
+with the reviewed digest and `--import-public-certificate`. This separate
+action checks the signature and context in a disposable home first, then
+re-verifies locally. It assigns no ownertrust and releases no body. Subsequent
+commands can omit the certificate file and digest. Keep the issuer pin.
+
+In the desktop palette choose **Locate pinned certificate…**, supply the file
+and independent fingerprint, then review the verified details. **Verify this
+object only** keeps the pins for that palette. **Import public certificate…**
+requires confirmation. Neither choice resumes an earlier plaintext action.
+Offline verification can only account for revocations available locally.
+
 ## Revocation and history
 
 Deleting a recipient from a new version does not make old ciphertext undecryptable. Storage systems may retain old versions indefinitely. When semantic revocation matters, rotate or invalidate the underlying value as well as producing a newly sealed object.

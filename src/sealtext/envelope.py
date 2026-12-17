@@ -38,7 +38,7 @@ def _crc24(crc: int, data: bytes) -> int:
     return crc
 
 
-def read_armor(source: BinaryIO, packets: BinaryIO) -> str:
+def read_armor(source: BinaryIO, packets: BinaryIO, *, label: bytes = b"MESSAGE") -> str:
     """Decode one message and hash its exact input, including line endings.
 
     GnuPG 2.2 and 2.4 can mistake the end delimiter for data when the
@@ -51,8 +51,8 @@ def read_armor(source: BinaryIO, packets: BinaryIO) -> str:
         digest.update(raw)
         return raw.removesuffix(b"\r\n").removesuffix(b"\n")
 
-    if line() != b"-----BEGIN PGP MESSAGE-----":
-        raise FormatError("expected an ASCII-armored PGP MESSAGE")
+    if line() != b"-----BEGIN PGP " + label + b"-----":
+        raise FormatError("unexpected OpenPGP armor type")
     while header := line():
         if len(header) > 1024 or not re.fullmatch(rb"[A-Za-z0-9-]+: [ -~]*", header):
             raise FormatError("invalid OpenPGP armor header")
@@ -77,7 +77,7 @@ def read_armor(source: BinaryIO, packets: BinaryIO) -> str:
         if data[1:] != base64.b64encode(crc.to_bytes(3, "big")):
             raise FormatError("invalid OpenPGP armor checksum")
         data = line()
-    if data != b"-----END PGP MESSAGE-----" or source.read(1):
+    if data != b"-----END PGP " + label + b"-----" or source.read(1):
         raise FormatError("expected a single complete OpenPGP armor block")
     packets.seek(0)
     return digest.hexdigest()
@@ -200,3 +200,14 @@ def check_signed_message(stream: BinaryIO) -> str:
     ):
         raise FormatError("expected matching v3 one-pass and v4 binary SHA-2 signature")
     return one_pass[4:12].hex().upper()
+
+
+def check_public_certificate(stream: BinaryIO) -> None:
+    """Reject containers, secret/trust packets and extra primaries before GPG."""
+    packets = _packets(stream)
+    tag, primary = next(packets, (None, b""))
+    if tag != 6 or not primary.startswith(b"\x04"):
+        raise FormatError("expected one v4 public certificate")
+    for tag, prefix in packets:
+        if tag not in (2, 13, 14, 17) or not prefix:
+            raise FormatError("unexpected packet in public certificate")

@@ -116,6 +116,64 @@ class CiphertextActionTests(unittest.TestCase):
         }
         return recognizer.RecipientPalette(self.settings, self.armor, metadata)
 
+    def test_missing_signer_does_not_resume_release(self):
+        palette = self._palette(match=True)
+        missing = recognizer.MissingSigner("A" * 40, "B" * 16)
+        with patch.object(recognizer, "QMessageBox") as box, \
+             patch.object(recognizer.QFileDialog, "getOpenFileName", return_value=("/local/key", "")), \
+             patch.object(recognizer.QInputDialog, "getText", return_value=("A" * 40, True)), \
+             patch.object(palette, "_start") as start:
+            dialog = box.return_value
+            locate, envelope, cancel = object(), object(), object()
+            dialog.addButton.side_effect = [locate, envelope, cancel] * 2
+            dialog.clickedButton.return_value = cancel
+            palette._missing_signer(missing)
+            start.assert_not_called()
+            self.assertIn("(unverified)", palette._note.text())
+            self.assertIn("(advisory)", palette._note.text())
+            dialog.clickedButton.return_value = locate
+            palette._missing_signer(missing)
+            self.assertEqual(start.call_args.args, (
+                "inspect", "--compact", "--signer-certificate", "/local/key",
+                "--expect-issuer", "A" * 40,
+            ))
+        self.assertEqual(palette._certificate_args, ())
+        palette.close()
+
+    def test_review_pins_bytes_and_requires_separate_import_confirmation(self):
+        args = ("--signer-certificate", "/local/key", "--expect-issuer", "A" * 40)
+        raw = json.dumps({
+            "verified_signer_fingerprint": "A" * 40,
+            "verified_signing_key_fingerprint": "B" * 40,
+            "signer_certificate": {"file": "/local/key", "sha256": "c" * 64},
+        }).encode()
+        pinned = (*args, "--certificate-sha256", "c" * 64)
+        for choice in ("once", "cancel", "import"):
+            palette = self._palette(match=True)
+            with self.subTest(choice=choice), patch.object(recognizer, "QMessageBox") as box, \
+                 patch.object(palette, "_start") as start:
+                dialog = box.return_value
+                once, save, cancel = object(), object(), object()
+                dialog.addButton.side_effect = [once, save, cancel]
+                dialog.clickedButton.return_value = once if choice == "once" else save
+                box.question.return_value = (
+                    box.StandardButton.Yes if choice == "import" else box.StandardButton.Cancel
+                )
+                palette._review_certificate(raw, args)
+                if choice == "import":
+                    self.assertEqual(start.call_args.args, (
+                        "inspect", "--compact", *pinned, "--import-public-certificate",
+                    ))
+                else:
+                    start.assert_not_called()
+                if choice == "once":
+                    box.question.assert_not_called()
+                    self.assertIn("B" * 40, palette._note.text())
+                    self.assertEqual(palette._certificate_args, pinned)
+                else:
+                    self.assertEqual(palette._certificate_args, ())
+            palette.close()
+
     def test_recognition_metadata_is_schema_checked(self) -> None:
         valid = {
             "ciphertext_sha256": "sha256:" + "a" * 64,

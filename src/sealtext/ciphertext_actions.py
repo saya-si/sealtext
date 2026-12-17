@@ -34,7 +34,9 @@ from PySide6.QtGui import QCloseEvent, QCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
@@ -43,7 +45,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .cli import EXIT_MISSING_SIGNER
 from .core import PlatformError
+from .gpg import MissingSigner
 from .runtime import disable_core_dumps
 from .signal_relay import ShutdownSignalRelay
 
@@ -201,7 +205,12 @@ class ProcessJob(QObject):
         self._process.setProcessEnvironment(environment)
         self._process.setProgram(self._program)
         self._process.setArguments(self._arguments)
-        self._process.setStandardErrorFile(os.devnull)
+        self.missing: MissingSigner | None = None
+        self._diagnostic = bytearray()
+        if program is None and operation in ("open", "inspect"):
+            self._process.readyReadStandardError.connect(self._drain_error)
+        else:
+            self._process.setStandardErrorFile(os.devnull)
         self._process.started.connect(self._started)
         self._process.readyReadStandardOutput.connect(self._drain)
         self._process.finished.connect(self._process_finished)
@@ -257,6 +266,10 @@ class ProcessJob(QObject):
         if len(self._output) > self._max_output:
             self._failed = True
             self._begin_termination(None)
+
+    def _drain_error(self) -> None:
+        chunk = bytes(self._process.readAllStandardError())
+        self._diagnostic.extend(chunk[:257 - len(self._diagnostic)])
 
     def _timeout(self) -> None:
         self._failed = True
@@ -314,6 +327,18 @@ class ProcessJob(QObject):
 
     def _process_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
         self._drain()
+        if (
+            exit_code == EXIT_MISSING_SIGNER and exit_status == QProcess.ExitStatus.NormalExit
+            and not self._failed and not self._output
+        ):
+            self._drain_error()
+            match = re.fullmatch(
+                rb'\["([A-F0-9]{40}(?:[A-F0-9]{24})?)", "([A-F0-9]{16})"\]\n',
+                self._diagnostic,
+            )
+            if match:
+                self.missing = MissingSigner(match[1].decode(), match[2].decode())
+        self._diagnostic.clear()
         success = (
             not self._failed
             and exit_status == QProcess.ExitStatus.NormalExit
@@ -419,6 +444,9 @@ class RecipientPalette(QDialog):
             "No plaintext has been released. Signer and signed metadata are unknown until verification.",
             self,
         )
+        self._note = note
+        note.setTextFormat(Qt.TextFormat.PlainText)
+        self._certificate_args: tuple[str, ...] = ()
         note.setWordWrap(True)
         layout.addWidget(note)
 
@@ -467,6 +495,8 @@ class RecipientPalette(QDialog):
             self.settings,
             operation,
             self.ciphertext,
+            "--missing-signer-json",
+            *self._certificate_args,
             *arguments,
             timeout_ms=timeout_ms,
             max_output=max_output,
@@ -477,7 +507,10 @@ class RecipientPalette(QDialog):
         def completed(result: bytes | None, *, current: ProcessJob = job) -> None:
             self.jobs_.discard(current)
             if not self._closing:
-                callback(result)
+                if current.missing:
+                    self._missing_signer(current.missing)
+                else:
+                    callback(result)
             if self._closing and not self.jobs_:
                 QTimer.singleShot(0, self.close)
 
@@ -546,6 +579,72 @@ class RecipientPalette(QDialog):
             return
         super().closeEvent(event)
 
+    def _missing_signer(self, missing: MissingSigner) -> None:
+        self._certificate_args = ()
+        self._note.setText(str(missing))
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Missing signer certificate")
+        dialog.setText(str(missing))
+        locate = dialog.addButton("Locate pinned certificate…", QMessageBox.ButtonRole.ActionRole)
+        envelope = dialog.addButton("Inspect envelope", QMessageBox.ButtonRole.ActionRole)
+        dialog.setDefaultButton(dialog.addButton(QMessageBox.StandardButton.Cancel))
+        dialog.exec()
+        if dialog.clickedButton() == envelope:
+            self._remember(TransientText(
+                "Sealtext • envelope only", json.dumps(self.metadata, indent=2),
+                expires=False, parent=self,
+            ))
+        if dialog.clickedButton() != locate:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Select a local public certificate")
+        if not path:
+            return
+        pin, ok = QInputDialog.getText(
+            self, "Pin signer", "Enter the full primary fingerprint from an independent source."
+        )
+        if not ok:
+            return
+        args = ("--signer-certificate", path, "--expect-issuer", pin)
+        self._start(
+            "inspect", "--compact", *args, max_output=MAX_PLAINTEXT,
+            callback=lambda raw: self._review_certificate(raw, args),
+        )
+
+    def _review_certificate(self, raw: bytes | None, args: tuple[str, ...]) -> None:
+        try:
+            metadata = json.loads(raw or b"")
+            cert = metadata["signer_certificate"]
+            digest = cert["sha256"]
+            summary = (
+                f"Verified primary: {metadata['verified_signer_fingerprint']}\n"
+                f"Verified signing key: {metadata['verified_signing_key_fingerprint']}\n"
+                f"Local file: {ascii(cert['file'])}\nSHA-256: {digest}"
+            )
+        except (ValueError, KeyError, TypeError):
+            self._failure("Certificate or signature verification failed. No plaintext released.")
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Verified signer")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(summary + "\nNo ownertrust will be assigned. No plaintext released.")
+        once = dialog.addButton("Verify this object only", QMessageBox.ButtonRole.ActionRole)
+        save = dialog.addButton("Import public certificate…", QMessageBox.ButtonRole.ActionRole)
+        dialog.setDefaultButton(dialog.addButton(QMessageBox.StandardButton.Cancel))
+        dialog.exec()
+        pinned = (*args, "--certificate-sha256", digest)
+        if dialog.clickedButton() == once:
+            self._certificate_args = pinned
+            self._note.setText(summary + "\nVerified for this object only.")
+        elif dialog.clickedButton() == save and QMessageBox.question(
+            self, "Confirm public import", "Permanently add this public certificate to your keyring?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) == QMessageBox.StandardButton.Yes:
+            self._start(
+                "inspect", "--compact", *pinned, "--import-public-certificate",
+                max_output=MAX_PLAINTEXT, callback=self._inspected,
+            )
+
     def inspect(self) -> None:
         self._start(
             "inspect",
@@ -564,6 +663,11 @@ class RecipientPalette(QDialog):
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._failure("Verified metadata was not valid JSON.")
             return
+        if isinstance(metadata, dict) and "verified_signer_fingerprint" in metadata:
+            self._note.setText(
+                f"Verified primary: {metadata['verified_signer_fingerprint']}\n"
+                f"Verified signing key: {metadata.get('verified_signing_key_fingerprint')}"
+            )
         self._remember(TransientText("Sealtext • verified metadata", text, expires=False, parent=self))
 
     @staticmethod

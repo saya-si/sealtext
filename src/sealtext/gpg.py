@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 import os
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from typing import BinaryIO, Mapping
 
@@ -11,8 +12,10 @@ from .core import (
     FormatError,
     ParsedPayload,
     PlatformError,
+    PolicyError,
     SealtextError,
     canonical_prefix,
+    check_expectations,
     normalize_fingerprint,
     parse_payload_fd,
 )
@@ -24,7 +27,9 @@ from .envelope import (
     encrypted_envelope,
     read_armor,
 )
+from .keyring import _gpg_base
 from .recipients import Certificate, certificates, compare_recipients
+from .signer import SignerCertificate
 
 
 class CryptoError(SealtextError):
@@ -33,6 +38,18 @@ class CryptoError(SealtextError):
 
 class VerificationError(SealtextError):
     """A decrypted object did not satisfy Sealtext verification rules."""
+
+
+class MissingSigner(VerificationError):
+    def __init__(self, issuer: str, signing_id: str):
+        self.issuer = issuer
+        self.signing_id = signing_id
+        super().__init__(
+            "Ciphertext is locally decryptable. Signer certificate is missing.\n"
+            f"Claimed issuer: {issuer} (unverified)\n"
+            f"Signing key ID: {signing_id} (advisory)\n"
+            "No plaintext has been released."
+        )
 
 
 @dataclass
@@ -45,6 +62,7 @@ class VerifiedObject:
     outer_recipient_key_ids: tuple[str, ...]
     outer_encryption_profile: str
     recipient_comparison: dict[str, object]
+    certificate: dict[str, str] | None = None
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -59,6 +77,7 @@ class VerifiedObject:
 
     def metadata(self) -> dict[str, object]:
         return {
+            **({"signer_certificate": self.certificate} if self.certificate else {}),
             "format": "sealtext/1",
             "headers": dict(self.parsed.headers),
             "verified_signer_fingerprint": self.signer_primary_fingerprint,
@@ -79,19 +98,6 @@ def _memfile(name: str, *, buffering: int = 0) -> BinaryIO:
             "it will not silently fall back to a persistent plaintext temporary file"
         )
     return os.fdopen(os.memfd_create(name), "w+b", buffering=buffering)
-
-
-def _gpg_base(gpg_bin: str) -> list[str]:
-    return [
-        gpg_bin,
-        "--no-options",
-        "--batch",
-        "--yes",
-        "--no-tty",
-        "--auto-key-locate",
-        "clear",
-        "--no-auto-key-retrieve",
-    ]
 
 
 def _local_certificates(gpg_bin: str) -> dict[str, Certificate]:
@@ -138,11 +144,12 @@ def _write_payload(stream: BinaryIO, prefix: bytes, body: BinaryIO) -> None:
 
 
 def _run_gpg(
-    gpg_bin: str, args: list[str], source: BinaryIO, output: BinaryIO, *, prefix: bytes | None = None
+    gpg_bin: str, args: list[str], source: BinaryIO, output: BinaryIO, *, prefix: bytes | None = None,
+    probe_signer: str | None = None,
 ) -> Status:
-    # Never parse human diagnostics or key user IDs as machine status. Separate
-    # anonymous files also avoid a pipe deadlock while streaming a large body.
-    with _memfile("sealtext-status", buffering=-1) as status, _memfile("sealtext-diagnostics") as errors:
+    # Never parse human diagnostics or key user IDs as machine status. An
+    # anonymous file avoids a pipe deadlock while streaming a large body.
+    with _memfile("sealtext-status", buffering=-1) as status:
         fd = status.fileno()
         try:
             with subprocess.Popen(
@@ -150,7 +157,7 @@ def _run_gpg(
                 pass_fds=(fd,),
                 stdin=source if prefix is None else subprocess.PIPE,
                 stdout=output,
-                stderr=errors,
+                stderr=subprocess.DEVNULL,
             ) as process:
                 if prefix is not None:
                     assert process.stdin is not None
@@ -171,11 +178,25 @@ def _run_gpg(
             "BADMDC", "ERRMDC", "BADSIG", "DECRYPTION_FAILED", "ERRSIG", "FAILURE",
             "NODATA", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY", "BADARMOR",
         }
+        if (
+            probe_signer and fatal - {"FAILURE"} == {"ERRSIG", "NO_PUBKEY"}
+            and all(row[:1] == ["gpg-exit"] for row in records.get("FAILURE", []))
+            and _one(records, "NO_PUBKEY") == [probe_signer]
+            and _one(records, "ERRSIG")[:1] == [probe_signer]
+            and _one(records, "ERRSIG")[5:6] == ["9"]
+            and _one(records, "PLAINTEXT")[:1] == ["62"]
+            and not records.keys() & {"GOODSIG", "VALIDSIG", "ERROR"}
+        ):
+            _one(records, "NEWSIG")
+            try:
+                claim = parse_payload_fd(output.fileno()).headers["issuer-fingerprint"]
+            except FormatError:
+                raise VerificationError("invalid unverified Sealtext payload") from None
+            raise MissingSigner(claim, probe_signer)
         if process.returncode or fatal:
-            errors.seek(max(0, errors.tell() - 4096))
-            detail = errors.read().decode("utf-8", "replace").strip()
+            # Human diagnostics can contain attacker-controlled literal names and UIDs.
             reason = ", ".join(sorted(fatal)) or f"exit {process.returncode}"
-            raise CryptoError(f"GnuPG failed ({reason}): {detail}")
+            raise CryptoError(f"GnuPG failed ({reason})")
         output.seek(0)
         return records
 
@@ -274,10 +295,38 @@ def _check_encryption_status(envelope: EncryptedEnvelope, records: Status) -> No
         )
 
 
+def _verify_signed(
+    gpg: str, signed: BinaryIO, plaintext: BinaryIO, signing_id: str,
+    expectations: Mapping[str, str | None], *, home: str | None = None, probe: bool = False,
+) -> tuple[ParsedPayload, str, str]:
+    signed.seek(0)
+    plaintext.seek(0)
+    plaintext.truncate()
+    args = ["--homedir", home, "--no-autostart"] if home else []
+    records = _run_gpg(
+        gpg, [*args, "--no-armor", "--decrypt"], signed, plaintext,
+        probe_signer=signing_id if probe else None,
+    )
+    if _one(records, "PLAINTEXT")[:1] != ["62"]:
+        raise VerificationError("expected one binary literal")
+    key, primary = _parse_valid_signature(records)
+    if len(key) != 40 or signing_id != key[-16:]:
+        raise VerificationError("one-pass signature key ID does not match the signing key")
+    parsed = parse_payload_fd(plaintext.fileno())
+    if parsed.headers["issuer-fingerprint"] != primary:
+        raise VerificationError(
+            "signed issuer-fingerprint does not match the verified OpenPGP primary key"
+        )
+    check_expectations(parsed, **expectations)
+    return parsed, key, primary
+
+
 def decrypt_and_verify(
     *,
     input_stream: BinaryIO,
     gpg_bin: str = "gpg",
+    candidate: SignerCertificate | None = None,
+    expectations: Mapping[str, str | None] | None = None,
 ) -> VerifiedObject:
     with (
         _memfile("sealtext-packets") as packets,
@@ -293,17 +342,30 @@ def decrypt_and_verify(
         _check_encryption_status(envelope, records)
 
         signing_id = check_signed_message(signed)
-        records = _run_gpg(gpg_bin, ["--no-armor", "--decrypt"], signed, plaintext)
-        if _one(records, "PLAINTEXT")[:1] != ["62"]:
-            raise VerificationError("expected one binary literal")
-        signing_fingerprint, primary_fingerprint = _parse_valid_signature(records)
-        if len(signing_fingerprint) != 40 or signing_id != signing_fingerprint[-16:]:
-            raise VerificationError("one-pass signature key ID does not match the signing key")
-        parsed = parse_payload_fd(plaintext.fileno())
-        if parsed.headers["issuer-fingerprint"] != primary_fingerprint:
-            raise VerificationError(
-                "signed issuer-fingerprint does not match the verified OpenPGP primary key"
-            )
+        verification = (gpg_bin, signed, plaintext, signing_id, expectations or {})
+        provenance = None
+        try:
+            parsed, signing_fingerprint, primary_fingerprint = _verify_signed(*verification, probe=True)
+        except MissingSigner as missing:
+            if candidate is None:
+                raise
+            with tempfile.TemporaryDirectory(prefix="sealtext-signer-") as home:
+                public, sha256, bound_key = candidate.stage(gpg_bin, home, missing.issuer, signing_id)
+                parsed, signing_fingerprint, primary_fingerprint = _verify_signed(*verification, home=home)
+                if signing_fingerprint != bound_key or primary_fingerprint != missing.issuer:
+                    raise VerificationError("verified signature differs from pinned binding")
+            if candidate.permanent:
+                candidate.import_public(gpg_bin, public)
+                parsed, signing_fingerprint, primary_fingerprint = _verify_signed(*verification)
+                if signing_fingerprint != bound_key or primary_fingerprint != missing.issuer:
+                    raise VerificationError("imported signer differs from pinned binding")
+            provenance = {
+                "file": str(candidate.path), "sha256": sha256,
+                "scope": "imported" if candidate.permanent else "object only",
+            }
+        else:
+            if candidate is not None:
+                raise PolicyError("signer already available locally, omit the recovery certificate")
 
         declared = parsed.headers["recipient-fingerprints"].split(",")
         comparison = compare_recipients(
@@ -318,4 +380,5 @@ def decrypt_and_verify(
             outer_recipient_key_ids=envelope.recipient_key_ids,
             outer_encryption_profile=envelope.profile,
             recipient_comparison=comparison,
+            certificate=provenance,
         )
