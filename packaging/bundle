@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run([sys.executable, "-m", "build", "--no-isolation", "--wheel",
                     "--outdir", output], cwd=source, env=env, stdout=sys.stderr, check=True)
     wheel, = output.glob("*-py3-none-any.whl")
-    for item in ("LICENSE", "README.md", "docs", "packaging/xfce.py"):
+    for item in ("LICENSE", "README.md", "docs", "certificates", "packaging/xfce.py"):
         target = output / item
         target.parent.mkdir(parents=True, exist_ok=True)
         if (source / item).is_dir():

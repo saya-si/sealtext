@@ -5,6 +5,7 @@ import getpass
 import io
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -19,16 +20,19 @@ from .core import (
     check_expectations,
     copy_body,
     open_body,
+    normalize_fingerprint,
 )
-from .gpg import CryptoError, VerificationError, decrypt_and_verify, seal_to_stream
+from .gpg import CryptoError, MissingSigner, VerificationError, decrypt_and_verify, seal_to_stream
 from .keyring import list_certificates
 from .recognition import recognize_envelope
 from .runtime import disable_core_dumps
+from .signer import PinnedSigner
 
 EXIT_CRYPTO = 3
 EXIT_VERIFICATION = 4
 EXIT_POLICY = 5
 EXIT_PLATFORM = 6
+EXIT_MISSING_SIGNER = 7
 MAX_ARMORED_OBJECT = 128 * 1024
 
 
@@ -148,6 +152,15 @@ def _parser() -> argparse.ArgumentParser:
         help="child command after --; no shell is used",
     )
 
+    inspect.add_argument("--expect-issuer", help="require this full primary fingerprint")
+    inspect.add_argument("--import-signer", action="store_true",
+                         help="explicitly import the verified public certificate (requires SHA-256)")
+    for command in (inspect, open_parser, use):
+        sources = command.add_mutually_exclusive_group()
+        sources.add_argument("--signer-certificate", type=Path, help="local public certificate file")
+        sources.add_argument("--signer-registry", type=Path, help="local directory of PRIMARY.asc files")
+        command.add_argument("--certificate-sha256", help="pin exact certificate file bytes")
+        command.add_argument("--missing-signer-json", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -203,8 +216,28 @@ def _run_seal(args: argparse.Namespace) -> int:
     return 0
 
 
+def _candidate(args: argparse.Namespace) -> PinnedSigner | None:
+    path = args.signer_certificate
+    importing = getattr(args, "import_signer", False)
+    if path is None and args.signer_registry is None:
+        if importing or args.certificate_sha256:
+            raise PolicyError("select a local signer certificate")
+        return None
+    if not args.expect_issuer:
+        raise PolicyError("supply an independently pinned --expect-issuer fingerprint")
+    if (importing or args.signer_registry) and not args.certificate_sha256:
+        raise PolicyError("registry and import require --certificate-sha256")
+    if args.signer_registry:
+        path = args.signer_registry / (normalize_fingerprint(args.expect_issuer) + ".asc")
+    signer = PinnedSigner.load(path, args.expect_issuer, args.certificate_sha256)
+    print(f"Signer certificate {str(signer.path)!a} SHA-256 {signer.sha256}", file=sys.stderr)
+    return signer
+
+
 def _run_inspect(args: argparse.Namespace) -> int:
-    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
+    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg,
+                            candidate=_candidate(args), import_signer=args.import_signer) as verified:
+        check_expectations(verified.parsed, **_expectations(args))
         if args.compact:
             json.dump(
                 verified.metadata(),
@@ -261,7 +294,8 @@ def _run_open(args: argparse.Namespace) -> int:
             "refusing to reveal plaintext in an interactive terminal without --allow-terminal"
         )
 
-    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
+    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg,
+                            candidate=_candidate(args)) as verified:
         check_expectations(verified.parsed, **_expectations(args))
         _warn_recipients(verified.recipient_comparison)
         copy_body(verified.fd, verified.parsed, sys.stdout.buffer)
@@ -275,7 +309,8 @@ def _run_use(args: argparse.Namespace) -> int:
     if not command:
         raise PolicyError("use requires a child command after --")
 
-    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg) as verified:
+    with decrypt_and_verify(input_stream=sys.stdin.buffer, gpg_bin=args.gpg,
+                            candidate=_candidate(args)) as verified:
         check_expectations(verified.parsed, **_expectations(args))
         _warn_recipients(verified.recipient_comparison)
         with open_body(verified.fd, verified.parsed) as plaintext:
@@ -303,6 +338,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command_name == "use":
             return _run_use(args)
         parser.error(f"unknown command: {args.command_name}")
+    except MissingSigner as exc:
+        if args.missing_signer_json:
+            print(json.dumps({"unverified_issuer": exc.claimed, "advisory_key_id": exc.signing_id}))
+        print(f"sealtext: {exc}", file=sys.stderr)
+        return EXIT_MISSING_SIGNER
     except VerificationError as exc:
         print(f"sealtext: verification failed: {exc}", file=sys.stderr)
         return EXIT_VERIFICATION
