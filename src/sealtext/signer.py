@@ -1,13 +1,13 @@
 """Offline, caller-pinned public certificates. Never use a UID as authority."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 from io import BytesIO
 import os
 from pathlib import Path
 import stat
 import subprocess
-from dataclasses import dataclass
 
 from .core import PolicyError, normalize_fingerprint
 from .envelope import _packets, read_armor
@@ -51,7 +51,7 @@ class PinnedSigner:
     packets: bytes
 
     @classmethod
-    def load(cls, path: Path, primary: str, expected_digest: str | None):
+    def load(cls, path: Path, primary: str, expected_digest: str | None) -> PinnedSigner:
         primary = normalize_fingerprint(primary)
         data = read_local(path)
         digest = hashlib.sha256(data).hexdigest()
@@ -59,20 +59,33 @@ class PinnedSigner:
             raise PolicyError("signer certificate SHA-256 mismatch")
         return cls(primary, path.absolute(), digest, public_packets(data))
 
-    def import_public(self, gpg: str, home: str | None = None):
+    @staticmethod
+    def _import(gpg: str, packets: bytes, home: str | None) -> None:
         command = _gpg_base(gpg) + ["--no-autostart", "--no-auto-check-trustdb"]
         if home is not None:
             command.extend(["--homedir", home])
         result = subprocess.run(
-            command + ["--no-armor", "--import-options",
-                       "import-minimal,keep-ownertrust", "--import"],
-            input=self.packets, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            command + ["--no-armor", "--import-options", "keep-ownertrust", "--import"],
+            input=public_packets(packets), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if result.returncode:
             raise VerificationError("public certificate import failed")
 
+    def import_verified(self, gpg: str, home: str) -> None:
+        # Only transfer GnuPG's minimal public export from the verified home.
+        # Neither the original path nor unrelated third-party certifications
+        # are needed for persistent import.
+        exported = subprocess.run(
+            _gpg_base(gpg) + ["--homedir", home, "--no-autostart",
+                              "--export-options", "export-minimal", "--export", self.primary],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        if exported.returncode or not exported.stdout:
+            raise VerificationError("verified public certificate unavailable")
+        self._import(gpg, exported.stdout, None)
+
     def validate(self, gpg: str, home: str, signing_id: str) -> str:
-        self.import_public(gpg, home)
+        self._import(gpg, self.packets, home)
         result = subprocess.run(
             _gpg_base(gpg) + ["--homedir", home, "--no-autostart", "--with-colons",
                               "--with-subkey-fingerprint", "--list-options",

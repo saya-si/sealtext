@@ -433,7 +433,7 @@ class RecipientPalette(QDialog):
         note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(note)
         self._note = note
-        self._pin = ()
+        self._pin = None
         self._locate = QPushButton("Locate pinned certificate…", self)
         self._locate.clicked.connect(self._locate_signer)
         self._envelope = QPushButton("Inspect envelope", self)
@@ -485,7 +485,7 @@ class RecipientPalette(QDialog):
         except (ValueError, KeyError, TypeError):
             self._failure("Could not verify this object.")
             return
-        self._pin = ()
+        self._pin = None
         self._import.hide()
         self._note.setText(
             "Ciphertext is locally decryptable. Signer certificate is missing.\n"
@@ -515,8 +515,7 @@ class RecipientPalette(QDialog):
         except SealtextError:
             self._failure("Invalid fingerprint or public certificate file.")
             return
-        provenance = (f"Local file  {path!a}\nSHA-256  {candidate.sha256}\n"
-                      f"Pinned primary  {candidate.primary}")
+        provenance = self._source(candidate)
         question = QMessageBox(self)
         question.setTextFormat(Qt.TextFormat.PlainText)
         question.setText(provenance + "\nNo permanent import or trust assignment.")
@@ -525,42 +524,46 @@ class RecipientPalette(QDialog):
         question.exec()
         if question.clickedButton() != once:
             return
-        options = ("--signer-certificate", path, "--expect-issuer", candidate.primary,
-                   "--certificate-sha256", candidate.sha256)
-        self._start("inspect", "--compact", max_output=MAX_PLAINTEXT, pin=options,
-                    callback=lambda raw: self._verified(raw, options, provenance))
+        self._start("inspect", "--compact", max_output=MAX_PLAINTEXT, pin=candidate,
+                    callback=lambda raw: self._verified(raw, candidate))
 
-    def _verified(self, raw, options, provenance, *, imported=False):
+    @staticmethod
+    def _source(pin: PinnedSigner) -> str:
+        return (f"Local file  {str(pin.path)!a}\nSHA-256  {pin.sha256}\n"
+                f"Pinned primary  {pin.primary}")
+
+    def _verified(self, raw: bytes | None, pin: PinnedSigner, *, imported=False) -> None:
         try:
             info = json.loads(raw)
             primary = info["verified_signer_fingerprint"]
             signing = info["verified_signing_key_fingerprint"]
-            if primary != options[3] or not re.fullmatch("[0-9A-F]{40}", signing):
+            if primary != pin.primary or not re.fullmatch("[0-9A-F]{40}", signing):
                 raise ValueError
         except (TypeError, KeyError, ValueError):
             self._failure("Could not verify the certificate, signature and signed context.")
             return
-        self._pin = options
-        self._provenance = provenance
+        self._pin = pin
         scope = "Public certificate imported" if imported else "Verified for this object only"
         self._note.setText(f"{scope}\nVerified primary  {primary}\nVerified signing key  {signing}\n"
-                           f"{provenance}\nChoose an action to release plaintext.")
+                           f"{self._source(pin)}\nChoose an action to release plaintext.")
         self._import.setVisible(not imported)
         self._locate.hide()
         self._dismiss.setText("Dismiss")
 
     def _import_signer(self) -> None:
+        pin = self._pin
+        if pin is None:
+            return
         question = QMessageBox(self)
         question.setTextFormat(Qt.TextFormat.PlainText)
         question.setText("Import this public certificate into your local keyring?\n"
-                         + self._provenance + "\nNo ownertrust will be assigned.")
+                         + self._source(pin) + "\nNo ownertrust will be assigned.")
         question.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
         question.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if question.exec() != QMessageBox.StandardButton.Yes:
             return
-        options, source = self._pin, self._provenance
         self._start("inspect", "--compact", "--import-signer", max_output=MAX_PLAINTEXT,
-                    pin=options, callback=lambda raw: self._verified(raw, options, source, imported=True))
+                    pin=pin, callback=lambda raw: self._verified(raw, pin, imported=True))
 
     def _start(
         self,
@@ -568,18 +571,22 @@ class RecipientPalette(QDialog):
         *arguments: str,
         max_output: int,
         callback,
-        pin=None,
+        pin: PinnedSigner | None = None,
         timeout_ms: int = 20_000,
     ) -> None:
         if self._closing:
             return
+        pin = pin or self._pin
+        if pin is not None:
+            arguments += ("--signer-certificate", str(pin.path), "--expect-issuer", pin.primary,
+                          "--certificate-sha256", pin.sha256)
         # QApplication outlives a closing palette. The palette stays hidden but
         # valid until every job reports that its whole process group is gone.
         job = ProcessJob(
             self.settings,
             operation,
             self.ciphertext,
-            *arguments, "--missing-signer-json", *(self._pin if pin is None else pin),
+            *arguments, "--missing-signer-json",
             timeout_ms=timeout_ms,
             max_output=max_output,
             parent=QApplication.instance(),

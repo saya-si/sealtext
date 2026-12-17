@@ -309,8 +309,10 @@ def _check_encryption_status(envelope: EncryptedEnvelope, records: Status) -> No
         )
 
 
-def _verify_signed(gpg_bin: str, signed: BinaryIO, plaintext: BinaryIO,
-                   signing_id: str, home: str | None = None) -> tuple[str, str, ParsedPayload]:
+def _verify_signed(
+    gpg_bin: str, signed: BinaryIO, plaintext: BinaryIO,
+    signing_id: str, home: str | None = None,
+) -> tuple[str, str, ParsedPayload]:
     signed.seek(0)
     plaintext.seek(0)
     plaintext.truncate()
@@ -322,7 +324,10 @@ def _verify_signed(gpg_bin: str, signed: BinaryIO, plaintext: BinaryIO,
     signing, primary = _parse_valid_signature(records)
     if len(signing) != 40 or signing_id != signing[-16:]:
         raise VerificationError("one-pass signature key ID does not match the signing key")
-    parsed = parse_payload_fd(plaintext.fileno())
+    try:
+        parsed = parse_payload_fd(plaintext.fileno())
+    except FormatError:
+        raise VerificationError("invalid signed Sealtext context") from None
     if parsed.headers["issuer-fingerprint"] != primary:
         raise VerificationError(
             "signed issuer-fingerprint does not match the verified OpenPGP primary key"
@@ -367,8 +372,9 @@ def decrypt_and_verify(
                 verified = _verify_signed(gpg_bin, signed, plaintext, signing_id, home)
                 if verified[:2] != (expected, candidate.primary):
                     raise VerificationError("signature does not match pinned certificate")
+                if import_signer:
+                    candidate.import_verified(gpg_bin, home)
             if import_signer:
-                candidate.import_public(gpg_bin)
                 verified = _verify_signed(gpg_bin, signed, plaintext, signing_id)
                 if verified[:2] != (expected, candidate.primary):
                     raise VerificationError("local verification differs after public import")

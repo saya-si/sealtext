@@ -59,6 +59,15 @@ class SignerRecovery(unittest.TestCase):
         gpg(cls.sender, "--import", data=cls.wrong)
         cls.ciphertext = cls.encrypt(cls.primary)
         cls.false_claim = cls.encrypt(cls.recipient)
+        # Re-encrypt a modified signed literal with a valid outer integrity check.
+        signed = gpg(cls.sender, "--compress-algo", "none", "--local-user", cls.signing + "!",
+                     "--sign", data=canonical_prefix(build_headers(
+                         issuer_fingerprint=cls.primary,
+                         recipient_fingerprints=[cls.recipient])) + BODY)
+        assert signed.count(BODY) == 1
+        cls.forged = gpg(cls.sender, "--no-literal", "--compress-algo", "none", "--armor",
+                         "--trust-model", "always", "--recipient", cls.recipient,
+                         "--encrypt", data=signed.replace(BODY, b"X" * len(BODY)))
         revocation = (cls.sender / "openpgp-revocs.d" / (cls.primary + ".rev")).read_bytes()
         gpg(cls.sender, "--import", data=revocation[revocation.index(b":-----BEGIN")+1:])
         cls.revoked = gpg(cls.sender, "--export", cls.primary)
@@ -115,6 +124,7 @@ class SignerRecovery(unittest.TestCase):
             (self.no_binding, self.primary, self.ciphertext),
             (self.revoked, self.primary, self.ciphertext),
             (self.public, self.primary, self.false_claim),
+            (self.public, self.primary, self.forged),
         ):
             path = self.root / "bad.gpg"
             path.write_bytes(data)
@@ -152,6 +162,12 @@ class SignerRecovery(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertNotIn(BODY, result.stderr)
         self.assertNotIn(b"signed-context", result.stderr)
+        marker = self.root / "executed"
+        result = self.cli("use", "--", sys.executable, "-c",
+                          f"from pathlib import Path; Path({str(marker)!r}).touch()")
+        self.assertEqual(result.returncode, 7)
+        self.assertFalse(marker.exists())
+        self.assertEqual(result.stdout, b"")
         pins = ["--expect-issuer", self.primary, "--signer-registry", str(self.root),
                 "--certificate-sha256", self.digest]
         for extra in (["--expect-target", "wrong"], ["--expect-kind", "wrong"]):
@@ -164,13 +180,23 @@ class SignerRecovery(unittest.TestCase):
 
     def test_explicit_import(self):
         # Restore the recipient-only public keyring for independent test ordering.
+        config = self.receiver / "gpg.conf"
+        config.write_text("# existing local configuration\n")
+        self.addCleanup(config.unlink)
+
         def custody():
             keys = self.receiver / "private-keys-v1.d"
-            return (sorted((p.name, p.stat().st_mtime_ns) for p in keys.iterdir()),
+            return (config.read_bytes(), config.stat().st_mtime_ns,
+                    sorted((p.name, p.stat().st_mtime_ns) for p in keys.iterdir()),
+                    sorted((p.name, p.stat().st_ino) for p in self.receiver.glob("S.gpg-agent*")),
                     tuple(line for line in gpg(self.receiver, "--export-ownertrust").splitlines()
                           if not line.startswith(b"#")),
                     fingerprints(self.receiver, "--list-secret-keys"))
         before = custody()
+        refused = self.cli("inspect", "--expect-issuer", self.primary, "--signer-certificate",
+                           str(self.path), "--import-signer")
+        self.assertEqual(refused.returncode, 5)
+        self.assertEqual(gpg(self.receiver, "--export"), self.wrong)
         result = self.cli("inspect", "--expect-issuer", self.primary, "--signer-certificate",
                           str(self.path), "--certificate-sha256", self.digest, "--import-signer")
         self.assertEqual(result.returncode, 0, result.stderr)

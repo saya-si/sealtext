@@ -109,6 +109,10 @@ Inspect authenticated metadata without releasing the body:
 sealtext inspect < value.seal
 ```
 
+If the signer certificate is missing, [verify a pinned public certificate
+offline](docs/missing-signer.md). A separate confirmation is required to
+keep the certificate.
+
 Release plaintext explicitly into a pipe:
 
 ```bash

@@ -171,13 +171,12 @@ class CiphertextActionTests(unittest.TestCase):
         self.assertTrue(palette._import.isHidden())
         self.assertFalse(palette._envelope.isHidden())
         self.assertEqual(palette._dismiss.text(), "Cancel")
-        options = ("--signer-certificate", "/local/key", "--expect-issuer", primary,
-                   "--certificate-sha256", "0" * 64)
+        pin = recognizer.PinnedSigner(primary, Path("/local/key"), "0" * 64, b"")
         with patch.object(palette, "_start") as start:
             palette._verified(json.dumps({
                 "verified_signer_fingerprint": primary,
                 "verified_signing_key_fingerprint": signing,
-            }).encode(), options, "Local file")
+            }).encode(), pin)
             start.assert_not_called()
             self.assertIn(primary, palette._note.text())
             self.assertIn(signing, palette._note.text())
